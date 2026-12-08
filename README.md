@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="50%">
-      <h3>🎨 Avatar Studio 3D (Tùy Chỉnh Nhân Vật Chuẩn Roblox)</h3>
+      <h3>🎨 Avatar Studio 3D (Tùy Chỉnh Nhân Vật 3D)</h3>
       <ul>
         <li><b>Studio 3D Thời Gian Thực:</b> Xem trước nhân vật trong khung studio Three.js xoay 360 độ mượt mà bằng chuột hoặc cảm ứng trước khi vào phòng hoặc ngay khi đang chơi.</li>
         <li><b>Màu Da Từng Bộ Phận:</b> Tùy chọn đổi màu toàn thân hoặc chỉnh màu riêng cho từng phần (Đầu, Thân, Tay trái, Tay phải, Chân trái, Chân phải) theo bảng màu kinh điển của Roblox.</li>
