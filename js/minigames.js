@@ -415,6 +415,22 @@ export class MinigameManager {
   triggerAction() {
     if (this.isDead || this.isBeingJumpscared) return;
 
+    const me = this.getMe();
+    if (!me) {
+      this.toast('⚠️ Vui lòng vào phòng lễ hội trước khi kích hoạt Minigame [G]!');
+      return;
+    }
+
+    if (!this.scene || !this.theme) {
+      this.toast('⚠️ Bản đồ 3D chưa sẵn sàng — hãy đợi tải xong rồi bấm [G] lại nhé!');
+      return;
+    }
+
+    if (this.theme === 'casino') {
+      this.toast('🎰 Trong Mật Thất Casino hãy lại gần các bàn Roulette, Blackjack, Slot, Plinko và nhấn [E] để chơi!');
+      return;
+    }
+
     const now = performance.now();
     if (
       this.theme === 'tet' &&
@@ -432,9 +448,6 @@ export class MinigameManager {
     if (now - this.lastActionTime < 280) return;
     this.lastActionTime = now;
 
-    const me = this.getMe();
-    if (!me) return;
-
     switch (this.theme) {
       case 'christmas':
         this.actionPvPSnowball();
@@ -447,6 +460,9 @@ export class MinigameManager {
         break;
       case 'valentine':
         this.actionPvPCupid();
+        break;
+      default:
+        this.toast('🎮 Chủ đề hiện tại chưa có kỹ năng [G].');
         break;
     }
   }
@@ -822,7 +838,7 @@ export class MinigameManager {
 
     playSfx('tet_lixi', 'tet');
     this.toast('🐉 BẠN ĐÃ CƯỠI LÊN RỒNG THẦN! Dùng W/S/A/D/Space để bay lượn trên bầu trời (30s)!');
-    this.emitOp?.('dragon_mount', { riding: true, skin: this.currentDragonSkin, questStage });
+    this.emitOp?.({ k: 'dragon_mount', riding: true, skin: this.currentDragonSkin, questStage });
   }
 
   stopDragonRide() {
@@ -849,7 +865,7 @@ export class MinigameManager {
     }
 
     this.toast('🎉 Chuyến bay kết thúc! Rồng Thần đã đưa bạn hạ cánh an toàn.');
-    this.emitOp?.('dragon_mount', { riding: false });
+    this.emitOp?.({ k: 'dragon_mount', riding: false });
   }
 
   isRiding() {
@@ -1334,10 +1350,11 @@ export class MinigameManager {
     board.classList.remove('hidden');
     const sorted = [...this.scores.values()].sort((a, b) => b.score - a.score);
 
-    let html = `<h4>🏆 ${title || 'BẢNG CHIẾN ĐẤU'}</h4><div class="mg-list">`;
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    let html = `<h4>🏆 ${esc(title || 'BẢNG CHIẾN ĐẤU')}</h4><div class="mg-list">`;
     sorted.slice(0, 5).forEach((entry, idx) => {
       const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '•';
-      html += `<div class="mg-row"><span>${medal} ${entry.name}</span><b>${entry.score}</b></div>`;
+      html += `<div class="mg-row"><span>${medal} ${esc(entry.name)}</span><b>${Number(entry.score) || 0}</b></div>`;
     });
     html += `</div>`;
     board.innerHTML = html;

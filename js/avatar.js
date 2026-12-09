@@ -2,7 +2,11 @@
 import * as THREE from 'three';
 import { COSTUMES } from './themes.js';
 import { buildCarvedPumpkin, buildOrnamentMesh, buildAccessoryMesh, buildAuraMesh, G, mat, part } from './props.js';
-import { getFaceCanvasTexture } from './avatar_customizer.js';
+import {
+  getFaceCanvasTexture,
+  getClassicShirtTexture as getStudioClassicShirtTexture,
+  getClassicPantsTexture as getStudioClassicPantsTexture,
+} from './avatar_customizer.js';
 
 const HEIGHT = 1.72;
 const _headPos = new THREE.Vector3();
@@ -1060,133 +1064,6 @@ export class Avatar {
   }
 }
 
-  applyCustomization(cfg) {
-    if (!cfg) return;
-    this.customConfig = cfg;
-
-    // A. Skin colors for individual limbs & body
-    const sHead = cfg.skin?.head || cfg.skin?.all || '#f5cd30';
-    const sTorso = cfg.skin?.torso || cfg.skin?.all || '#0d69ac';
-    const sLArm = cfg.skin?.leftArm || cfg.skin?.all || '#f5cd30';
-    const sRArm = cfg.skin?.rightArm || cfg.skin?.all || '#f5cd30';
-    const sLLeg = cfg.skin?.leftLeg || cfg.skin?.all || '#5b9c37';
-    const sRLeg = cfg.skin?.rightLeg || cfg.skin?.all || '#5b9c37';
-
-    this.headMesh.material = mat(sHead);
-    this.leftForearm.material = mat(sLArm);
-    this.leftHand.material = mat(sLArm);
-    this.rightForearm.material = mat(sRArm);
-    this.rightHand.material = mat(sRArm);
-
-    this.shirtMesh.material = mat(sTorso);
-    this.leftSleeve.material = mat(sLArm);
-    this.rightSleeve.material = mat(sRArm);
-
-    this.pelvisMesh.material = mat(sLLeg);
-    this.leftThigh.material = mat(sLLeg);
-    this.rightThigh.material = mat(sRLeg);
-
-    // B. Head Type (Classic Boxy vs Round / Dynamic)
-    const hType = cfg.headType || 'classic';
-    if (hType === 'classic') {
-      this.headMesh.geometry = G.box();
-      this.headMesh.scale.set(0.42, 0.42, 0.42);
-      this.faceDecal.position.z = 0.218;
-    } else {
-      this.headMesh.geometry = G.sph();
-      this.headMesh.scale.set(0.42, 0.44, 0.42);
-      this.faceDecal.position.z = 0.222;
-    }
-
-    // C. Classic 2D Faces vs 3D Eyes
-    const faceKey = cfg.classicFace || 'smile';
-    if (faceKey && faceKey !== 'default') {
-      const fTex = getFaceTexture(faceKey);
-      this.faceDecal.material.map = fTex;
-      this.faceDecal.material.needsUpdate = true;
-      this.faceDecal.visible = true;
-      this.leftEye.visible = false;
-      this.rightEye.visible = false;
-      if (this.leftCheek) this.leftCheek.visible = false;
-      if (this.rightCheek) this.rightCheek.visible = false;
-      this.mouthMesh.visible = false;
-    } else {
-      this.faceDecal.visible = false;
-      this.leftEye.visible = true;
-      this.rightEye.visible = true;
-      if (this.leftCheek) this.leftCheek.visible = true;
-      if (this.rightCheek) this.rightCheek.visible = true;
-      this.mouthMesh.visible = true;
-    }
-
-    // D. Hair
-    const hStyle = cfg.hairStyle || 'classic_part';
-    const hColor = cfg.hairColor || '#543310';
-    if (hStyle && hStyle !== 'none') {
-      this.buildAvatarHair(this.hairGroup, hStyle, hColor);
-    } else {
-      this.hairGroup.clear();
-    }
-
-    // E. Body Scaling & Proportions
-    const sc = cfg.bodyScale || { height: 1.0, width: 1.0, depth: 1.0, head: 1.0 };
-    const h = sc.height || 1.0;
-    const w = sc.width || 1.0;
-    const d = sc.depth || 1.0;
-    const hd = sc.head || 1.0;
-
-    this.torso.scale.set(w, h, d);
-    this.headGroup.scale.set(hd, hd, hd);
-    this.leftArm.scale.set(w * 0.95, h, d);
-    this.rightArm.scale.set(w * 0.95, h, d);
-    this.leftLeg.scale.set(w * 0.95, h, d);
-    this.rightLeg.scale.set(w * 0.95, h, d);
-
-    this.leftArm.position.x = -0.3 * w;
-    this.rightArm.position.x = 0.3 * w;
-    this.leftLeg.position.x = -0.13 * w;
-    this.rightLeg.position.x = 0.13 * w;
-
-    // F. Layered Clothing 3D
-    this.layeredClothing.torso.clear();
-    this.layeredClothing.leftArm.clear();
-    this.layeredClothing.rightArm.clear();
-    this.layeredClothing.hips.clear();
-    this.layeredClothing.leftLeg.clear();
-    this.layeredClothing.rightLeg.clear();
-    if (cfg.layered) {
-      this.buildAvatarLayeredClothing(this.layeredClothing, cfg.layered);
-    }
-
-    // G. Classic 2D Clothing
-    if (cfg.classic?.shirt && cfg.classic.shirt !== 'none') {
-      const sTex = getClassicShirtTexture(cfg.classic.shirt);
-      const sMat = new THREE.MeshStandardMaterial({ map: sTex, roughness: 0.65 });
-      this.shirtMesh.material = sMat;
-      this.leftSleeve.material = sMat;
-      this.rightSleeve.material = sMat;
-    }
-    if (cfg.classic?.pants && cfg.classic.pants !== 'none') {
-      const pTex = getClassicPantsTexture(cfg.classic.pants);
-      const pMat = new THREE.MeshStandardMaterial({ map: pTex, roughness: 0.7 });
-      this.pelvisMesh.material = pMat;
-      this.leftThigh.material = pMat;
-      this.rightThigh.material = pMat;
-    }
-    if (cfg.classic?.tshirt && cfg.classic.tshirt !== 'none') {
-      const tTex = getTshirtDecalTexture(cfg.classic.tshirt);
-      this.tshirtDecal.material.map = tTex;
-      this.tshirtDecal.material.needsUpdate = true;
-      this.tshirtDecal.visible = true;
-    } else {
-      this.tshirtDecal.visible = false;
-    }
-
-    // Accessories & Auras if present
-    this.setAccessory(cfg.accessory || null);
-    this.setAura(cfg.aura || null);
-  }
-
   applyCostume(costumeKey = 'default') {
     this.costumeKey = COSTUMES[costumeKey] ? costumeKey : 'default';
     const cfg = COSTUMES[this.costumeKey];
@@ -1204,6 +1081,7 @@ export class Avatar {
       : mat('#111827');
 
     this.headMesh.material = skinM;
+    this.neckMesh.material = skinM;
     this.leftForearm.material = skinM;
     this.rightForearm.material = skinM;
     this.leftHand.material = skinM;
@@ -1230,11 +1108,9 @@ export class Avatar {
     if (cfg.hair) {
       const hm = mat(cfg.hair);
       if (cfg.flatHead) {
-        // Frankenstein flat top hair + neck bolts
         part(this.hairGroup, G.cyl(), hm, [0, 0.34, 0], [0.43, 0.18, 0.43]);
         part(this.hairGroup, G.cyl(), mat('#95a5a6', { metalness: 0.6 }), [0, 0.12, 0], [0.06, 0.56, 0.06], [0, 0, Math.PI / 2]);
       } else {
-        // Stylish rounded hair cap + bangs
         part(this.hairGroup, G.sph(), hm, [0, 0.25, -0.02], [0.45, 0.38, 0.45]);
         part(this.hairGroup, G.box(), hm, [0, 0.34, 0.14], [0.34, 0.12, 0.16], [0.2, 0, 0]);
       }
@@ -1264,7 +1140,7 @@ export class Avatar {
       part(this.torsoExtras, G.box(), mat('#c0392b'), [0.08, 0.28, 0.13], [0.14, 0.18, 0.02], [0, 0, 0.3]);
     }
 
-    if (this.customConfig) {
+    if (this.customConfig && this.costumeKey === 'default') {
       this.applyCustomization(this.customConfig);
     }
   }
@@ -1285,7 +1161,9 @@ export class Avatar {
     if (cfg.skin) {
       if (cfg.skin.mode === 'advanced') {
         const headSkin = cfg.skin.head || '#ffdbb5';
-        this.headMesh.material = mat(headSkin);
+        const headMat = mat(headSkin);
+        this.headMesh.material = headMat;
+        this.neckMesh.material = headMat;
         if (cfg.skin.leftArm) {
           const laMat = mat(cfg.skin.leftArm);
           this.leftForearm.material = laMat;
@@ -1308,6 +1186,7 @@ export class Avatar {
       } else {
         const skinM = mat(cfg.skin.all || '#ffdbb5');
         this.headMesh.material = skinM;
+        this.neckMesh.material = skinM;
         this.leftForearm.material = skinM;
         this.rightForearm.material = skinM;
         this.leftHand.material = skinM;
@@ -1315,27 +1194,24 @@ export class Avatar {
       }
     }
 
-    // 2. Head Shape
+    // 2. Head Shape (G.sph and G.cyl have radius 0.5 -> front surface at scale.z * 0.5)
     const hShape = cfg.headShape || 'classic_round';
     if (hShape === 'classic_block') {
-      // Keep the classic silhouette, but soften the geometry so faces and hair
-      // do not intersect sharp corners when the head is resized.
       this.headMesh.geometry = G.sph();
       this.headMesh.scale.set(0.46, 0.44, 0.43);
-      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.44;
+      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.228;
     } else if (hShape === 'dynamic_head') {
       this.headMesh.geometry = G.cyl();
       this.headMesh.scale.set(0.38, 0.44, 0.38);
-      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.39;
+      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.205;
     } else if (hShape === 'chibi_head') {
       this.headMesh.geometry = G.sph();
       this.headMesh.scale.set(0.50, 0.48, 0.48);
-      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.49;
+      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.254;
     } else {
-      // classic_round
       this.headMesh.geometry = G.sph();
       this.headMesh.scale.set(0.42, 0.44, 0.42);
-      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.43;
+      if (this.faceDecalMesh) this.faceDecalMesh.position.z = 0.224;
     }
 
     // 3. Face Decal vs Default Eyes/Mouth
@@ -1438,8 +1314,6 @@ export class Avatar {
       hdScale *= 1.4;
     }
 
-    // Preset multipliers and saved sliders must not create proportions that
-    // make layers intersect or detach from their pivots.
     hScale = Math.min(1.30, Math.max(0.72, hScale));
     wScale = Math.min(1.30, Math.max(0.78, wScale));
     hdScale = Math.min(1.28, Math.max(0.78, hdScale));
@@ -1450,16 +1324,16 @@ export class Avatar {
     // 6. Classic 2D Clothing
     const shirtId = cfg.classicClothing?.shirt;
     if (shirtId && shirtId !== 'none') {
-      const sTex = getClassicShirtTexture(shirtId);
-      const sMat = clothingMapMaterial('shirt:' + shirtId, sTex, 0.65);
+      const sTex = getStudioClassicShirtTexture(shirtId);
+      const sMat = clothingMapMaterial('studio_shirt:' + shirtId, sTex, 0.65);
       this.shirtMesh.material = sMat;
       this.leftSleeve.material = sMat;
       this.rightSleeve.material = sMat;
     }
     const pantsId = cfg.classicClothing?.pants;
     if (pantsId && pantsId !== 'none') {
-      const pTex = getClassicPantsTexture(pantsId);
-      const pMat = clothingMapMaterial('pants:' + pantsId, pTex, 0.7);
+      const pTex = getStudioClassicPantsTexture(pantsId);
+      const pMat = clothingMapMaterial('studio_pants:' + pantsId, pTex, 0.7);
       this.pelvisMesh.material = pMat;
       this.leftThigh.material = pMat;
       this.rightThigh.material = pMat;
@@ -1978,7 +1852,7 @@ export class Avatar {
     }
 
     // Dynamic Head Blinking & Breathing Expressions
-    if (this.customConfig?.headType === 'dynamic' && this.leftEye?.visible) {
+    if ((this.customConfig?.headShape === 'dynamic_head' || this.customConfig?.headType === 'dynamic') && this.leftEye?.visible) {
       this.blinkTimer = (this.blinkTimer || 2.5) - dt;
       if (this.blinkTimer <= 0) {
         this.isBlinking = true;

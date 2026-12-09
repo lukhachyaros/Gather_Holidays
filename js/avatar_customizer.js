@@ -767,129 +767,379 @@ let previewAnimFrame = null;
 let isDraggingPreview = false;
 let prevMouseX = 0;
 let avatarRotY = 0;
+let studioPreviewMode = 'none'; // 'webgl' | '2d' | 'shared'
+let studioResizeObserver = null;
+let studioCanvasEl = null;
+let studioDragBound = false;
+let sharedStudioBridge = null; // Registered in Stage 1 to use main WebGLRenderer (1-context mode)
+
+export function registerSharedStudioRenderer(bridge) {
+  sharedStudioBridge = bridge || null;
+}
+
+function drawAvatar2DFallback(canvas, cfg) {
+  if (!canvas || !cfg) return;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(220, Math.round(rect.width || canvas.clientWidth || 320));
+  const h = Math.max(260, Math.round(rect.height || canvas.clientHeight || 380));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.7);
+  grad.addColorStop(0, '#1e293b');
+  grad.addColorStop(1, '#0b0f19');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  const skinAll = cfg.skin?.all || '#ffdbb5';
+  const adv = cfg.skin?.mode === 'advanced';
+  const headCol = (adv ? cfg.skin?.head : skinAll) || '#ffdbb5';
+  const torsoCol = (adv ? cfg.skin?.torso : '#3b82f6') || '#3b82f6';
+  const lArmCol = (adv ? cfg.skin?.leftArm : skinAll) || '#ffdbb5';
+  const rArmCol = (adv ? cfg.skin?.rightArm : skinAll) || '#ffdbb5';
+  const lLegCol = (adv ? cfg.skin?.leftLeg : '#2b3a4a') || '#2b3a4a';
+  const rLegCol = (adv ? cfg.skin?.rightLeg : '#2b3a4a') || '#2b3a4a';
+  const hairCol = cfg.hairColor || '#3a2314';
+
+  const cx = w * 0.5;
+  const cy = h * 0.54;
+  const hs = Math.min(1.3, Math.max(0.75, Number(cfg.heightScale) || 1));
+  const ws = Math.min(1.35, Math.max(0.78, Number(cfg.widthScale) || 1));
+  const hds = Math.min(1.35, Math.max(0.78, Number(cfg.headScale) || 1));
+  const yawCos = Math.cos(avatarRotY);
+  const facingBack = yawCos < -0.15;
+
+  // Pedestal ellipse
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 108 * hs, 72 * ws, 16, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Legs
+  const legW = 22 * ws;
+  const legH = 74 * hs;
+  ctx.fillStyle = lLegCol;
+  ctx.beginPath();
+  ctx.roundRect(cx - legW - 4, cy + 32 * hs, legW, legH, 8);
+  ctx.fill();
+  ctx.fillStyle = rLegCol;
+  ctx.beginPath();
+  ctx.roundRect(cx + 4, cy + 32 * hs, legW, legH, 8);
+  ctx.fill();
+
+  // Torso & Layered outerwear tint
+  const torsoW = 64 * ws;
+  const torsoH = 76 * hs;
+  const lc = cfg.layeredClothing || {};
+  let outfitCol = torsoCol;
+  if (lc.jacket && lc.jacket !== 'none') outfitCol = lc.jacket.includes('red') ? '#b91c1c' : lc.jacket.includes('denim') ? '#2563eb' : '#1e293b';
+  else if (lc.sweater && lc.sweater !== 'none') outfitCol = lc.sweater.includes('xmas') ? '#dc2626' : '#7c3aed';
+  else if (lc.dressSkirt && lc.dressSkirt !== 'none') outfitCol = '#ec4899';
+
+  ctx.fillStyle = outfitCol;
+  ctx.beginPath();
+  ctx.roundRect(cx - torsoW / 2, cy - torsoH * 0.56, torsoW, torsoH, 14);
+  ctx.fill();
+
+  // Arms
+  const armW = 18 * ws;
+  const armH = 68 * hs;
+  ctx.fillStyle = lArmCol;
+  ctx.beginPath();
+  ctx.roundRect(cx - torsoW / 2 - armW - 4, cy - torsoH * 0.5, armW, armH, 8);
+  ctx.fill();
+  ctx.fillStyle = rArmCol;
+  ctx.beginPath();
+  ctx.roundRect(cx + torsoW / 2 + 4, cy - torsoH * 0.5, armW, armH, 8);
+  ctx.fill();
+
+  // Head
+  const headR = 32 * hds;
+  const headY = cy - torsoH * 0.56 - headR - 6;
+  ctx.fillStyle = headCol;
+  ctx.beginPath();
+  if (cfg.headShape === 'classic_block') {
+    ctx.roundRect(cx - headR, headY - headR, headR * 2, headR * 2, 12);
+  } else {
+    ctx.arc(cx, headY, headR, 0, Math.PI * 2);
+  }
+  ctx.fill();
+
+  // Hair cap
+  if (cfg.hairStyle && cfg.hairStyle !== 'bald') {
+    ctx.fillStyle = hairCol;
+    ctx.beginPath();
+    ctx.arc(cx, headY - headR * 0.25, headR * 1.04, Math.PI, Math.PI * 2);
+    ctx.fill();
+    if (cfg.hairStyle === 'long_wavy' || cfg.hairStyle === 'ponytail') {
+      ctx.fillRect(cx - headR * 1.02, headY - headR * 0.2, headR * 0.28, headR * 1.35);
+      ctx.fillRect(cx + headR * 0.74, headY - headR * 0.2, headR * 0.28, headR * 1.35);
+    }
+  }
+
+  // Face features (when facing front)
+  if (!facingBack) {
+    const faceShift = Math.sin(avatarRotY) * headR * 0.28;
+    ctx.fillStyle = '#0f172a';
+    if (cfg.classicFace === 'sunglasses') {
+      ctx.fillRect(cx + faceShift - headR * 0.55, headY - 6, headR * 1.1, 12);
+    } else {
+      ctx.beginPath();
+      ctx.arc(cx + faceShift - headR * 0.3, headY - 3, 4, 0, Math.PI * 2);
+      ctx.arc(cx + faceShift + headR * 0.3, headY - 3, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(cx + faceShift, headY + 6, headR * 0.28, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+  }
+
+  // Footer note for 2D mode
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.82)';
+  ctx.font = '600 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('Chế độ xem trước 2D (WebGL đang tạm nghỉ)', cx, h - 28);
+}
+
+function bindPreviewDragEvents(canvas) {
+  if (!canvas || studioDragBound) return;
+  studioDragBound = true;
+
+  const onDown = (clientX) => {
+    isDraggingPreview = true;
+    prevMouseX = clientX;
+  };
+  const onMove = (clientX) => {
+    if (!isDraggingPreview) return;
+    const delta = clientX - prevMouseX;
+    prevMouseX = clientX;
+    avatarRotY += delta * 0.015;
+    if (studioPreviewMode === 'shared' && sharedStudioBridge?.setRotation) {
+      sharedStudioBridge.setRotation(avatarRotY);
+    } else if (previewAvatar?.root) {
+      previewAvatar.root.rotation.y = avatarRotY;
+    } else if (studioPreviewMode === '2d' && workingConfig) {
+      drawAvatar2DFallback(studioCanvasEl, workingConfig);
+    }
+  };
+  const onUp = () => {
+    isDraggingPreview = false;
+  };
+
+  canvas.addEventListener('pointerdown', (e) => {
+    onDown(e.clientX);
+    try { canvas.setPointerCapture?.(e.pointerId); } catch {}
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!isDraggingPreview) return;
+    onMove(e.clientX);
+  });
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+}
+
+function setViewportBadge(text) {
+  const badge = document.getElementById('avatarViewportBadge');
+  if (badge) badge.textContent = text;
+}
+
+function resizePreviewRenderer() {
+  if (!studioCanvasEl) return;
+  const width = Math.max(160, Math.round(studioCanvasEl.clientWidth || 320));
+  const height = Math.max(180, Math.round(studioCanvasEl.clientHeight || 380));
+  if (studioPreviewMode === 'webgl' && previewRenderer && previewCamera) {
+    previewRenderer.setSize(width, height, false);
+    previewCamera.aspect = width / height;
+    previewCamera.updateProjectionMatrix();
+    fitPreviewCamera();
+  } else if (studioPreviewMode === '2d' && workingConfig) {
+    drawAvatar2DFallback(studioCanvasEl, workingConfig);
+  }
+}
 
 export function initAvatarStudioScene(canvas) {
   if (!canvas) return;
+  studioCanvasEl = canvas;
+  bindPreviewDragEvents(canvas);
 
-  if (previewAnimFrame) cancelAnimationFrame(previewAnimFrame);
-
-  previewScene = new THREE.Scene();
-  previewScene.background = new THREE.Color('#0b0f19');
-
-  const width = canvas.clientWidth || 320;
-  const height = canvas.clientHeight || 420;
-
-  previewCamera = new THREE.PerspectiveCamera(40, width / height, 0.1, 50);
-  previewCamera.position.set(0, 1.15, 3.2);
-
-  previewRenderer = new THREE.WebGLRenderer({
-    canvas,
-    antialias: true,
-    alpha: false,
-    powerPreference: 'high-performance',
-  });
-  previewRenderer.setSize(width, height, false);
-  previewRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-  previewRenderer.shadowMap.enabled = true;
-
-  // Studio Lighting
-  const ambient = new THREE.AmbientLight(0xffffff, 1.1);
-  previewScene.add(ambient);
-
-  const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.8);
-  keyLight.position.set(2.5, 4.0, 3.5);
-  keyLight.castShadow = true;
-  previewScene.add(keyLight);
-
-  const fillLight = new THREE.DirectionalLight(0x38bdf8, 1.2);
-  fillLight.position.set(-2.5, 2.0, -1.5);
-  previewScene.add(fillLight);
-
-  const rimLight = new THREE.DirectionalLight(0xf472b6, 1.0);
-  rimLight.position.set(0, 3.0, -3.0);
-  previewScene.add(rimLight);
-
-  // Studio Pedestal Floor
-  const floorGeo = new THREE.CylinderGeometry(1.2, 1.3, 0.08, 36);
-  const floorMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    roughness: 0.25,
-    metalness: 0.4,
-  });
-  const pedestal = new THREE.Mesh(floorGeo, floorMat);
-  pedestal.position.set(0, -0.04, 0);
-  pedestal.receiveShadow = true;
-  previewScene.add(pedestal);
-
-  const ringGeo = new THREE.RingGeometry(1.05, 1.15, 36);
-  const ringMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide });
-  const ring = new THREE.Mesh(ringGeo, ringMat);
-  ring.rotation.x = Math.PI / 2;
-  ring.position.set(0, 0.002, 0);
-  previewScene.add(ring);
-
-  // Drag rotation interaction
-  canvas.onmousedown = (e) => {
-    isDraggingPreview = true;
-    prevMouseX = e.clientX;
-  };
-  window.addEventListener('mouseup', () => { isDraggingPreview = false; });
-  window.addEventListener('mousemove', (e) => {
-    if (!isDraggingPreview || !previewAvatar) return;
-    const delta = e.clientX - prevMouseX;
-    prevMouseX = e.clientX;
-    avatarRotY += delta * 0.015;
-    if (previewAvatar.root) previewAvatar.root.rotation.y = avatarRotY;
-  });
-
-  // Touch controls for mobile
-  canvas.ontouchstart = (e) => {
-    if (e.touches.length === 1) {
-      isDraggingPreview = true;
-      prevMouseX = e.touches[0].clientX;
-    }
-  };
-  canvas.ontouchend = () => { isDraggingPreview = false; };
-  canvas.ontouchmove = (e) => {
-    if (!isDraggingPreview || !previewAvatar || e.touches.length !== 1) return;
-    const delta = e.touches[0].clientX - prevMouseX;
-    prevMouseX = e.touches[0].clientX;
-    avatarRotY += delta * 0.015;
-    if (previewAvatar.root) previewAvatar.root.rotation.y = avatarRotY;
-  };
-
-  // Render loop
-  let clock = 0;
-  function animatePreview() {
-    clock += 0.025;
-    if (previewAvatar) {
-      previewAvatar.update(0.025);
-      // Gentle breathing idle sway
-      if (previewAvatar.hips) {
-        previewAvatar.hips.position.y = 0.78 + Math.sin(clock * 1.8) * 0.015;
-      }
-    }
-    previewRenderer.render(previewScene, previewCamera);
-    previewAnimFrame = requestAnimationFrame(animatePreview);
+  if (previewAnimFrame) {
+    cancelAnimationFrame(previewAnimFrame);
+    previewAnimFrame = null;
   }
-  animatePreview();
+
+  // Prefer shared main WebGLRenderer (1-context architecture) when available
+  if (sharedStudioBridge && typeof sharedStudioBridge.activate === 'function') {
+    try {
+      const ok = sharedStudioBridge.activate(canvas, workingConfig || loadAvatarCustomization(), avatarRotY);
+      if (ok) {
+        studioPreviewMode = 'shared';
+        setViewportBadge('360° LIVE 3D');
+        return;
+      }
+    } catch (err) {
+      console.warn('Shared Studio 3D bridge failed, falling back:', err);
+    }
+  }
+
+  // Fallback: standalone renderer wrapped safely in try/catch (reuses existing renderer if already initialized)
+  try {
+    if (!previewRenderer || !previewScene) {
+      previewScene = new THREE.Scene();
+      previewScene.background = new THREE.Color('#0b0f19');
+
+      const width = Math.max(160, canvas.clientWidth || 320);
+      const height = Math.max(180, canvas.clientHeight || 380);
+
+      previewCamera = new THREE.PerspectiveCamera(40, width / height, 0.1, 50);
+      previewCamera.position.set(0, 1.15, 3.2);
+
+      previewRenderer = new THREE.WebGLRenderer({
+        canvas,
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+      });
+      previewRenderer.setSize(width, height, false);
+      previewRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+      previewRenderer.shadowMap.enabled = true;
+
+      canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        if (previewAnimFrame) {
+          cancelAnimationFrame(previewAnimFrame);
+          previewAnimFrame = null;
+        }
+        studioPreviewMode = '2d';
+        setViewportBadge('2D FALLBACK');
+        if (workingConfig) drawAvatar2DFallback(canvas, workingConfig);
+      });
+
+      const ambient = new THREE.AmbientLight(0xffffff, 1.1);
+      previewScene.add(ambient);
+
+      const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.8);
+      keyLight.position.set(2.5, 4.0, 3.5);
+      keyLight.castShadow = true;
+      previewScene.add(keyLight);
+
+      const fillLight = new THREE.DirectionalLight(0x38bdf8, 1.2);
+      fillLight.position.set(-2.5, 2.0, -1.5);
+      previewScene.add(fillLight);
+
+      const rimLight = new THREE.DirectionalLight(0xf472b6, 1.0);
+      rimLight.position.set(0, 3.0, -3.0);
+      previewScene.add(rimLight);
+
+      const floorGeo = new THREE.CylinderGeometry(1.2, 1.3, 0.08, 36);
+      const floorMat = new THREE.MeshStandardMaterial({
+        color: 0x1e293b,
+        roughness: 0.25,
+        metalness: 0.4,
+      });
+      const pedestal = new THREE.Mesh(floorGeo, floorMat);
+      pedestal.position.set(0, -0.04, 0);
+      pedestal.receiveShadow = true;
+      previewScene.add(pedestal);
+
+      const ringGeo = new THREE.RingGeometry(1.05, 1.15, 36);
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(0, 0.002, 0);
+      previewScene.add(ring);
+
+      previewAvatar = null;
+    }
+
+    studioPreviewMode = 'webgl';
+    setViewportBadge('360° PREVIEW');
+    resizePreviewRenderer();
+
+    if (!studioResizeObserver && typeof ResizeObserver !== 'undefined') {
+      studioResizeObserver = new ResizeObserver(() => resizePreviewRenderer());
+      studioResizeObserver.observe(canvas.parentElement || canvas);
+    }
+
+    let lastTs = performance.now();
+    const animatePreview = (now) => {
+      const modal = document.getElementById('dlgAvatarCustomizer');
+      if (!modal || modal.classList.contains('hidden') || studioPreviewMode !== 'webgl') {
+        previewAnimFrame = null;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      try {
+        if (previewAvatar) {
+          previewAvatar.update(dt);
+        }
+        previewRenderer.render(previewScene, previewCamera);
+        previewAnimFrame = requestAnimationFrame(animatePreview);
+      } catch (renderErr) {
+        console.warn('Avatar Studio render error, switching to 2D fallback:', renderErr);
+        studioPreviewMode = '2d';
+        previewAnimFrame = null;
+        setViewportBadge('2D FALLBACK');
+        if (workingConfig) drawAvatar2DFallback(canvas, workingConfig);
+      }
+    };
+    previewAnimFrame = requestAnimationFrame(animatePreview);
+  } catch (err) {
+    console.warn('Avatar Studio WebGL unavailable, using 2D fallback:', err);
+    studioPreviewMode = '2d';
+    previewRenderer = null;
+    previewScene = null;
+    previewAvatar = null;
+    setViewportBadge('2D FALLBACK');
+    drawAvatar2DFallback(canvas, workingConfig || loadAvatarCustomization());
+  }
 }
 
 export function updatePreviewAvatar(cfg) {
-  if (!previewScene) return;
-  if (!previewAvatar) {
-    previewAvatar = new Avatar(null, {
-      name: 'Preview',
-      hue: 200,
-    });
-    if (previewAvatar.label) previewAvatar.label.visible = false;
-    previewScene.add(previewAvatar.root);
+  if (!cfg) return;
+  if (studioPreviewMode === 'shared' && sharedStudioBridge?.updateConfig) {
+    try {
+      sharedStudioBridge.updateConfig(cfg, avatarRotY);
+      return;
+    } catch (err) {
+      console.warn('Shared Studio update error:', err);
+    }
   }
-
-  previewAvatar.applyCustomization(cfg);
-  previewAvatar.root.position.set(0, 0, 0);
-  previewAvatar.root.rotation.y = avatarRotY;
-  fitPreviewCamera();
+  if (studioPreviewMode === '2d') {
+    drawAvatar2DFallback(studioCanvasEl, cfg);
+    return;
+  }
+  if (!previewScene) return;
+  try {
+    if (!previewAvatar) {
+      previewAvatar = new Avatar(null, {
+        name: 'Preview',
+        hue: 200,
+      });
+      if (previewAvatar.label) previewAvatar.label.visible = false;
+    }
+    if (previewAvatar.root.parent !== previewScene) {
+      previewScene.add(previewAvatar.root);
+    }
+    previewAvatar.applyCustomization(cfg);
+    previewAvatar.root.position.set(0, 0, 0);
+    previewAvatar.root.rotation.y = avatarRotY;
+    fitPreviewCamera();
+  } catch (err) {
+    console.warn('Avatar Studio update error, switching to 2D fallback:', err);
+    studioPreviewMode = '2d';
+    setViewportBadge('2D FALLBACK');
+    drawAvatar2DFallback(studioCanvasEl, cfg);
+  }
 }
 
 function fitPreviewCamera() {
@@ -919,26 +1169,46 @@ let currentTab = 'body';
 let currentSkinSubpart = 'head';
 let studioSaveCallback = null;
 
+export function isAvatarStudioOpen() {
+  const modal = document.getElementById('dlgAvatarCustomizer');
+  return !!modal && !modal.classList.contains('hidden');
+}
+
 export function openAvatarStudioModal(customConfig, onSave) {
   workingConfig = JSON.parse(JSON.stringify(customConfig || loadAvatarCustomization()));
   studioSaveCallback = onSave || null;
 
   const modal = document.getElementById('dlgAvatarCustomizer');
   if (!modal) return;
+
+  // Bind UI & Escape listeners FIRST so controls ALWAYS remain responsive even if 3D init fails
+  bindStudioGlobalEvents();
   modal.classList.remove('hidden');
+  setStudioTab(currentTab);
 
   const canvas = document.getElementById('avatarPreviewCanvas');
-  initAvatarStudioScene(canvas);
-  updatePreviewAvatar(workingConfig);
-
-  bindStudioGlobalEvents();
-  setStudioTab(currentTab);
+  try {
+    initAvatarStudioScene(canvas);
+    updatePreviewAvatar(workingConfig);
+  } catch (err) {
+    console.error('Avatar Studio open preview error:', err);
+    studioPreviewMode = '2d';
+    setViewportBadge('2D FALLBACK');
+    drawAvatar2DFallback(canvas, workingConfig);
+  }
 }
 
 export function closeAvatarStudioModal() {
   const modal = document.getElementById('dlgAvatarCustomizer');
   if (modal) modal.classList.add('hidden');
-  if (previewAnimFrame) cancelAnimationFrame(previewAnimFrame);
+  isDraggingPreview = false;
+  if (previewAnimFrame) {
+    cancelAnimationFrame(previewAnimFrame);
+    previewAnimFrame = null;
+  }
+  if (studioPreviewMode === 'shared' && sharedStudioBridge?.deactivate) {
+    try { sharedStudioBridge.deactivate(); } catch {}
+  }
 }
 
 function setStudioTab(tabId) {
@@ -955,15 +1225,38 @@ function bindStudioGlobalEvents() {
   if (!modal || modal.dataset.bound) return;
   modal.dataset.bound = 'true';
 
-  document.getElementById('btnCloseAvatarStudio')?.addEventListener('click', closeAvatarStudioModal);
-  document.getElementById('btnCancelAvatarStudio')?.addEventListener('click', closeAvatarStudioModal);
+  document.getElementById('btnCloseAvatarStudio')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeAvatarStudioModal();
+  });
+  document.getElementById('btnCancelAvatarStudio')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeAvatarStudioModal();
+  });
+
+  // Backdrop click closes modal safely
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeAvatarStudioModal();
+  });
+
+  // Independent Escape listener (capture phase so nothing in 3D loop can block it)
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isAvatarStudioOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAvatarStudioModal();
+    }
+  }, true);
 
   document.getElementById('btnSaveAvatarStudio')?.addEventListener('click', () => {
-    saveAvatarCustomization(workingConfig);
-    if (typeof studioSaveCallback === 'function') {
-      studioSaveCallback(workingConfig);
+    try {
+      saveAvatarCustomization(workingConfig);
+      if (typeof studioSaveCallback === 'function') {
+        studioSaveCallback(workingConfig);
+      }
+    } finally {
+      closeAvatarStudioModal();
     }
-    closeAvatarStudioModal();
   });
 
   document.getElementById('btnResetAvatarDefault')?.addEventListener('click', () => {

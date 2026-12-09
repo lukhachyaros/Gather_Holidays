@@ -517,9 +517,22 @@ let frameCount = 0,
 
 // ---------- Three.js Setup ----------
 let renderer, scene, camera, world;
+let webglReady = false;
+
+function showWebglFallback(reasonText) {
+  const overlay = $('webglFallbackOverlay');
+  const reasonEl = $('webglFallbackReason');
+  if (reasonEl && reasonText) reasonEl.textContent = reasonText;
+  if (overlay) overlay.classList.remove('hidden');
+}
+
+$('btnWebglReload')?.addEventListener('click', () => location.reload());
+$('btnWebglDismiss')?.addEventListener('click', () => $('webglFallbackOverlay')?.classList.add('hidden'));
+
 try {
+  const gameCanvas = $('game');
   renderer = new THREE.WebGLRenderer({
-    canvas: $('game'),
+    canvas: gameCanvas,
     antialias: true,
     alpha: true,
     powerPreference: 'high-performance',
@@ -530,48 +543,65 @@ try {
   renderer.shadowMap.enabled = initialGraphicsProfile.shadows;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(70, 1, 0.1, 300);
+  camera = new THREE.PerspectiveCamera(70, Math.max(1, innerWidth) / Math.max(1, innerHeight), 0.1, 300);
   world = new World(scene, updateMapLoadingScreen);
   world.setGraphicsQuality(initialGraphicsProfile);
   updateGraphicsQualityHint();
   minigames = new MinigameManager(scene, camera, () => me, () => peers, emitOp, toast, floaters);
-  seasonalActivities = new SeasonalActivities({
-    getState: () => state,
-    getSelfId: () => authorityClient.connected ? authorityClient.userId : net?.selfId,
-    getPlayerName: id => id === authorityClient.userId || id === net?.selfId ? me?.name : peers.get(id)?.name || 'Người chơi',
-    emitOp,
-    toast,
-    onCostumeSubmit: costumeKey => equipCostume(costumeKey),
-    getHeldItem: () => me?.heldItem,
-    getAuthorityEnabled: () => authorityClient.connected,
-    getServerNow: () => authorityClient.serverNow(),
-    consumeHeldItem: ornamentKey => {
-      if (me?.heldItem !== ornamentKey) return;
-      me.heldItem = null;
-      me.av?.setHeldItem(null);
-      updateStatusBadges();
-      syncMyAppearance();
-    },
-    onCapturePhoto: () => {
-      try {
-        renderer.render(scene, camera);
-        return renderer.domElement.toDataURL('image/png');
-      } catch {
-        return null;
-      }
-    },
+  webglReady = true;
+
+  gameCanvas?.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    webglReady = false;
+    showWebglFallback('Ngữ cảnh đồ họa 3D (WebGL Context) vừa bị trình duyệt ngắt do thiếu bộ nhớ GPU hoặc chế độ tiết kiệm năng lượng.');
   });
-  initAudio();
-  initCasino(world, toast, emitOp, () => me, () => peers, () => net?.selfId, logChat);
-  initMobileControls();
-  setupBuilderToolsInteraction();
-  setupAdminCommandAutocomplete();
+  gameCanvas?.addEventListener('webglcontextrestored', () => {
+    webglReady = true;
+    $('webglFallbackOverlay')?.classList.add('hidden');
+    resize();
+    toast('✨ Đồ họa 3D đã được khôi phục!');
+  });
 } catch (e) {
+  webglReady = false;
   console.error('Three.js / WebGL Setup Error:', e);
-  document.addEventListener('DOMContentLoaded', () => toast('Trình duyệt đang mở chế độ hạn chế đồ họa 3D'));
-} finally {
-  initGameSplashScreen();
+  showWebglFallback('Trình duyệt không thể khởi tạo ngữ cảnh WebGL 3D. Hãy bật Tăng tốc phần cứng (Hardware Acceleration) trong cài đặt trình duyệt rồi tải lại trang.');
+  toast('⚠️ Trình duyệt đang hạn chế đồ họa 3D (WebGL)');
 }
+
+seasonalActivities = new SeasonalActivities({
+  getState: () => state,
+  getSelfId: () => authorityClient.connected ? authorityClient.userId : net?.selfId,
+  getPlayerName: id => id === authorityClient.userId || id === net?.selfId ? me?.name : peers.get(id)?.name || 'Người chơi',
+  emitOp,
+  toast,
+  onCostumeSubmit: costumeKey => equipCostume(costumeKey),
+  getHeldItem: () => me?.heldItem,
+  getAuthorityEnabled: () => authorityClient.connected,
+  getServerNow: () => authorityClient.serverNow(),
+  consumeHeldItem: ornamentKey => {
+    if (me?.heldItem !== ornamentKey) return;
+    me.heldItem = null;
+    me.av?.setHeldItem(null);
+    updateStatusBadges();
+    syncMyAppearance();
+  },
+  onCapturePhoto: () => {
+    try {
+      if (!renderer || !scene || !camera) return null;
+      renderer.render(scene, camera);
+      return renderer.domElement.toDataURL('image/png');
+    } catch {
+      return null;
+    }
+  },
+});
+
+initAudio();
+initCasino(world, toast, emitOp, () => me, () => peers, () => net?.selfId, logChat);
+initMobileControls();
+setupBuilderToolsInteraction();
+setupAdminCommandAutocomplete();
+initGameSplashScreen();
 
 function initGameSplashScreen() {
   const splash = $('gameSplashScreen');
@@ -580,29 +610,53 @@ function initGameSplashScreen() {
   if (!splash) return;
 
   let finished = false;
-  const finish = () => {
+  let removed = false;
+  const cleanup = () => {
+    if (removed) return;
+    removed = true;
+    splash.classList.add('dismissed');
+    try {
+      if (splash.parentNode) splash.remove();
+    } catch (_) {}
+  };
+
+  const finish = (e) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (finished) return;
     finished = true;
     clearInterval(interval);
     clearTimeout(hardTimer);
     if (bar) bar.style.width = '100%';
     if (status) status.textContent = 'Hoàn tất! Đang vào sảnh...';
+    // Keep pointer-events blocking during fade-out so clicks never leak to Lobby underneath
     splash.classList.add('fade-out');
-    setTimeout(() => {
-      try {
-        if (splash.parentNode) splash.remove();
-      } catch (_) {}
-    }, 600);
+    splash.addEventListener('transitionend', cleanup, { once: true });
+    setTimeout(cleanup, 520);
   };
 
-  splash.onclick = finish;
-  const hardTimer = setTimeout(finish, 1600);
+  const blockClickThrough = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    finish(e);
+  };
 
-  let progress = 18;
+  splash.addEventListener('pointerdown', blockClickThrough);
+  splash.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  splash.addEventListener('touchstart', blockClickThrough, { passive: false });
+
+  const hardTimer = setTimeout(() => finish(null), 1500);
+
+  let progress = 22;
   const interval = setInterval(() => {
-    progress += Math.floor(Math.random() * 25) + 15;
+    progress += Math.floor(Math.random() * 26) + 16;
     if (progress >= 100) {
-      finish();
+      finish(null);
     } else {
       if (bar) bar.style.width = `${progress}%`;
       if (status) {
@@ -610,7 +664,7 @@ function initGameSplashScreen() {
         else if (progress > 30) status.textContent = 'Đang nạp không gian lễ hội 3D...';
       }
     }
-  }, 90);
+  }, 85);
 }
 
 function updateMapLoadingScreen({ active, progress = 0, message = '', themeKey, error } = {}) {
@@ -788,12 +842,20 @@ function initMobileControls() {
   }
 }
 function resize() {
-  if (!renderer) return;
-  renderer.setSize(innerWidth, innerHeight);
-  camera.aspect = innerWidth / innerHeight;
+  if (!renderer || !camera) return;
+  const w = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+  const h = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }
 addEventListener('resize', resize);
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(() => resize());
+  ro.observe(document.documentElement);
+  const cvEl = $('game');
+  if (cvEl) ro.observe(cvEl);
+}
 resize();
 
 // ---------- Cooldown Helper (3s Anti-Spam) ----------
@@ -907,6 +969,8 @@ $('inName').addEventListener('change', () => {
 });
 
 function openMyAvatarStudio() {
+  document.exitPointerLock?.();
+  keys.clear();
   openAvatarStudioModal(myAvatarCustom, (newCfg) => {
     myAvatarCustom = newCfg;
     if (me?.av) {
@@ -918,7 +982,6 @@ function openMyAvatarStudio() {
   });
 }
 
-$('btnOpenCustomizeFromLobby')?.addEventListener('click', openMyAvatarStudio);
 $('btnOpenAvatarStudio')?.addEventListener('click', openMyAvatarStudio);
 
 let manualRoomIdEdited = false;
@@ -1411,9 +1474,6 @@ async function start() {
     return;
   }
 
-  // Reset coin wallet to 0 upon entering/joining room (only codes nạp xu)
-  resetCoins();
-
   me.started = true;
   await loadCharacter();
   const sp = state.map.spawn || [14.5, 18.5];
@@ -1453,10 +1513,14 @@ async function start() {
     me.av.applyCustomization(myAvatarCustom);
   }
 
-  scene.add(me.av.root);
+  if (scene) scene.add(me.av.root);
 
   // Immediately synchronize 3D world before starting animation loop
-  await world.sync(state, roomName);
+  if (world && webglReady) {
+    await world.sync(state, roomName);
+  } else {
+    showWebglFallback('Không gian 3D chưa sẵn sàng do WebGL bị vô hiệu hóa trên trình duyệt.');
+  }
 
   $('topTheme').value = state.theme;
   $('topTheme').classList.toggle('hidden', roomName === SECRET_CASINO_ROOM);
@@ -2568,13 +2632,18 @@ function applyOp(op, senderId = null) {
     case 'mg_cupid_shoot':
     case 'mg_tet_cannon':
     case 'mg_halloween_lantern':
-    case 'mg_pvp_ko': {
+    case 'mg_pvp_ko':
+    case 'dragon_mount': {
       minigames?.handleNetworkOp(op);
-      break;
+      return;
     }
   }
   state.v = Math.max(state.v || 0, op.v || 0);
-  if (isHost() && state) {
+  const EPHEMERAL_OPS = new Set([
+    'casino_broadcast', 'firework', 'vampireScare', 'mediaSync', 'tvScroll',
+    'love_wishing_toss', 'dragon_mount',
+  ]);
+  if (isHost() && state && !EPHEMERAL_OPS.has(op.k) && !String(op.k || '').startsWith('mg_')) {
     net?.send('state', state);
   }
 }
@@ -3336,12 +3405,52 @@ $('lockModeSel').onchange = e => {
   );
 };
 
+function hasVisibleOverlay() {
+  return [...document.querySelectorAll('.overlay')].some(m => !m.classList.contains('hidden'));
+}
+
+function requestSafePointerLock(silent = false) {
+  const cvEl = $('game');
+  if (!webglReady || !state || !me?.started) {
+    if (!silent) toast('⚠️ Bản đồ 3D chưa sẵn sàng — bạn vẫn có thể kéo chuột trái để xoay camera!');
+    return false;
+  }
+  if (!cvEl || typeof cvEl.requestPointerLock !== 'function') {
+    if (!silent) toast('🖱️ Trình duyệt không hỗ trợ khóa chuột — hãy giữ & kéo chuột trái để xoay camera.');
+    return false;
+  }
+  try {
+    const maybePromise = cvEl.requestPointerLock();
+    if (maybePromise && typeof maybePromise.catch === 'function') {
+      maybePromise.catch(() => {
+        if (!silent) toast('🖱️ Không thể khóa chuột tự động — hãy giữ chuột trái kéo xoay camera hoặc bấm phím L.');
+      });
+    }
+    return true;
+  } catch {
+    if (!silent) toast('🖱️ Khóa chuột bị chặn — hãy giữ & kéo chuột trái để xoay camera!');
+    return false;
+  }
+}
+
+function triggerMinigameSafe() {
+  if (!webglReady || !world || !minigames) {
+    toast('⚠️ Đồ họa 3D / bản đồ chưa sẵn sàng nên chưa thể kích hoạt Minigame [G].');
+    return;
+  }
+  if (!state || !me?.started) {
+    toast('⚠️ Hãy vào một phòng lễ hội trước khi bấm Minigame [G]!');
+    return;
+  }
+  minigames.triggerAction();
+}
+
 function togglePointerLock() {
   if (document.pointerLockElement) {
     document.exitPointerLock?.();
   } else {
     $('peerMenu').classList.add('hidden');
-    $('game').requestPointerLock?.();
+    requestSafePointerLock(false);
   }
 }
 
@@ -3464,14 +3573,10 @@ $('topTheme').onchange = e => {
   emitOp({ k: 'theme', theme: e.target.value, byHost: net.selfId });
 };
 
-$('btnDrawerAvatarStudio').onclick = () => {
+$('btnDrawerAvatarStudio')?.addEventListener('click', () => {
   closeVerticalDrawer();
   openMyAvatarStudio();
-};
-$('btnDrawerCustomize').onclick = () => {
-  closeVerticalDrawer();
-  openMyAvatarStudio();
-};
+});
 $('btnLobby').onclick = () => { closeVerticalDrawer(); openLobbyOverlay(); };
 $('btnOpenLobbyFromSettings').onclick = () => {
   $('dlgSettings').classList.add('hidden');
@@ -3550,7 +3655,7 @@ $('btnBgm').onclick = () => {
   const on = toggleBgm();
   toast(on ? '🎵 Đã bật nhạc nền lễ hội' : '🔇 Đã tắt nhạc nền');
 };
-$('btnMinigame').onclick = () => { closeVerticalDrawer(); minigames?.triggerAction(); };
+$('btnMinigame').onclick = () => { closeVerticalDrawer(); triggerMinigameSafe(); };
 
 function toggleEmoteMenu(forceState = null) {
   const dlg = $('dlgEmotes');
@@ -4255,10 +4360,10 @@ function updateHud() {
     const isCasino = state?.theme === 'casino';
     $('btnCasinoWallet').classList.toggle('hidden', !isCasino);
     const countEl = $('btnCasinoWallet').querySelector('.casino-chip-count');
-    if (countEl) countEl.textContent = `$${getChips().toLocaleString()}`;
+    if (countEl) countEl.textContent = `${getChips().toLocaleString('vi-VN')} Xu`;
     $('btnCasinoWallet').onclick = () => {
-      claimFreeChips();
-      updateHud();
+      closeVerticalDrawer();
+      openCodeDialog();
     };
   }
 }
@@ -4613,6 +4718,24 @@ addEventListener('keydown', e => {
     }
   }
 
+  // Global Escape closes drawer, emote picker, or topmost non-mandatory overlay
+  if (e.key === 'Escape') {
+    closeVerticalDrawer();
+    toggleEmotePicker(false);
+    const openOverlays = [...document.querySelectorAll('.overlay:not(.hidden)')].filter(
+      el => el.id !== 'dlgKicked' && (el.id !== 'landing' || !!me?.started)
+    );
+    if (openOverlays.length > 0) {
+      const top = openOverlays[openOverlays.length - 1];
+      top.classList.add('hidden');
+      e.preventDefault();
+      return;
+    }
+  }
+
+  // Block gameplay hotkeys & movement while Lobby or any modal dialog is open
+  if (hasVisibleOverlay()) return;
+
   // Dragon flight steering controls
   if (minigames?.isRiding()) {
     if (code === 'KeyW' || k === 'w' || code === 'ArrowUp') minigames.dragonKeys.forward = true;
@@ -4636,10 +4759,6 @@ addEventListener('keydown', e => {
     $('chatIn').focus();
     e.preventDefault();
     return;
-  }
-  if (e.key === 'Escape') {
-    closeVerticalDrawer();
-    toggleEmotePicker(false);
   }
   if (k === 'v' || code === 'KeyV') toggleView();
   else if (k === 'l' || code === 'KeyL') togglePointerLock();
@@ -4667,11 +4786,7 @@ addEventListener('keydown', e => {
   else if ((k === 'b' || code === 'KeyB') && state?.mediaCurrent?.vid && state.mediaCurrent.kind !== 'web') triggerBypassAd();
   else if ((k === 'alt' || code.startsWith('Alt')) && document.pointerLockElement) document.exitPointerLock?.();
   else if (k === 'e' || code === 'KeyE') triggerInteract(activeTarget);
-  else if (k === 'g' || code === 'KeyG') minigames?.triggerAction();
-  else if (e.key === 'Escape' && !$('dlgEmotes').classList.contains('hidden')) {
-    toggleEmoteMenu(false);
-    e.preventDefault();
-  }
+  else if (k === 'g' || code === 'KeyG') triggerMinigameSafe();
   else if (e.key === '1' || code === 'Digit1') { triggerEmoteByKey('flex', '💪'); e.preventDefault(); return; }
   else if (e.key === '2' || code === 'Digit2') { triggerEmoteByKey('cheer_jump', '🕺'); e.preventDefault(); return; }
   else if (e.key === '3' || code === 'Digit3') { triggerEmoteByKey('starfish', '⭐'); e.preventDefault(); return; }
@@ -4764,7 +4879,7 @@ addEventListener(
     }
     e.preventDefault();
 
-    const zoomStep = Math.sign(e.deltaY) * 0.6; // > 0 scroll down (zoom out), < 0 scroll up (zoom in)
+    const zoomStep = Math.sign(e.deltaY) * 0.6;
     if (mode === 'fps') {
       if (e.deltaY > 0) {
         mode = 'tps';
@@ -4798,6 +4913,7 @@ const ndcOf = e =>
     : new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
 
 const floorPoint = ndc => {
+  if (!camera) return null;
   ray.setFromCamera(ndc, camera);
   const v = new THREE.Vector3();
   if (!ray.ray.intersectPlane(groundPlane, v)) return null;
@@ -4808,6 +4924,7 @@ const inMap = t => t && t.tx >= 0 && t.ty >= 0 && t.tx < state.map.w && t.ty < s
 const tileAt = (x, y) => (x < 0 || y < 0 || x >= state.map.w || y >= state.map.h ? '#' : state.map.rows[y][x]);
 
 function peerAt(ndc) {
+  if (!camera) return null;
   ray.setFromCamera(ndc, camera);
   let best = null,
     bd = 1e9;
@@ -4828,13 +4945,11 @@ cv.addEventListener('pointerdown', e => {
   if (!state) return;
   $('peerMenu').classList.add('hidden');
   if (e.button === 2) {
-    // Right-click toggles pointer lock immediately
     togglePointerLock();
     return;
   }
   if (e.button === 0 && (document.pointerLockElement || mode === 'fps')) {
-    // FPS Left-Click firing with precision crosshair recoil
-    minigames?.triggerAction();
+    triggerMinigameSafe();
     const ch = $('crosshair');
     if (ch) {
       ch.classList.add('crosshair-fire');
@@ -4856,7 +4971,6 @@ cv.addEventListener('pointermove', e => {
   const dx = locked ? e.movementX : e.clientX - down.x,
     dy = locked ? e.movementY : e.clientY - down.y;
 
-  // Filter out sudden pointer-lock browser jump spikes
   if (locked && (Math.abs(dx) > 250 || Math.abs(dy) > 250)) return;
 
   if (!locked) {
@@ -4879,13 +4993,16 @@ cv.addEventListener('pointerup', e => {
 cv.addEventListener('contextmenu', e => e.preventDefault());
 
 function handleClick(ndc, cx, cy) {
+  if (!webglReady || !camera) {
+    toast('⚠️ Cảnh 3D chưa khởi tạo WebGL — bấm giữ & kéo chuột để xoay hoặc bật tăng tốc phần cứng.');
+    return;
+  }
   const id = peerAt(ndc);
   if (id) return openPeerMenu(id, cx, cy);
 
   const fp = floorPoint(ndc);
   if (!fp) return;
 
-  // Click on a seat or hotspot if within reasonable distance
   if (world?.features) {
     for (const s of world.features.seats) {
       if (Math.hypot(fp.x - s.x, fp.y - s.y) < 0.85 && Math.hypot(me.x - s.x, me.y - s.y) < 4.5) {
@@ -4908,15 +5025,12 @@ function handleClick(ndc, cx, cy) {
     return;
   }
 
-  // If clicking open 3D space in combat/festive theme, fire weapon towards click point!
   if (state.theme === 'christmas' || state.theme === 'valentine' || state.theme === 'tet') {
-    minigames?.triggerAction();
+    triggerMinigameSafe();
   }
 
-  // If clicking empty 3D space and lockMode === 'click' (or in FPS mode), lock pointer for smooth look
-  const anyDialogOpen = [...document.querySelectorAll('.overlay')].some(m => !m.classList.contains('hidden'));
-  if (!anyDialogOpen && (lockMode === 'click' || mode === 'fps') && !document.pointerLockElement) {
-    cv.requestPointerLock?.();
+  if (!hasVisibleOverlay() && (lockMode === 'click' || mode === 'fps') && !document.pointerLockElement) {
+    requestSafePointerLock(true);
   }
 }
 

@@ -188,6 +188,7 @@ function buildSeasonalLandmark(type, variant = '') {
     addCylinder(0, 0.06, 0, 0.5, 0.05, warm);
   } else if (type === 'halloween_treasure') {
     const relic = mat('#a78bfa', { emissive: '#7c3aed', emissiveIntensity: 0.8, metalness: 0.45, roughness: 0.25 });
+    const gold = mat('#facc15', { emissive: '#d97706', emissiveIntensity: 0.45, metalness: 0.6, roughness: 0.25 });
     addBox(0, 0.26, 0, 0.78, 0.46, 0.55, wood);
     addBox(0, 0.5, 0, 0.82, 0.16, 0.6, warm);
     addBox(0, 0.29, 0.3, 0.12, 0.5, 0.04, relic);
