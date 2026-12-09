@@ -8,6 +8,7 @@ import {
   rollLixiReward,
 } from './themes.js';
 import { isSolid, buildThemeMap, validMap, migrateLegacyThemeMap } from './maps.js?v=20261114seasonalphase2';
+import { parseBuilderMapJson } from './room-builder-core.js';
 import { connect, connectLobby, hashPass, initSiteStats } from './net.js';
 import {
   initPlayer,
@@ -67,6 +68,8 @@ import {
   buyShopItem,
   equipShopItem,
   unequipShopItem,
+  setCasinoAuthorityHandler,
+  syncExternalBalance,
 } from './casino.js?v=2026111217';
 import {
   loadAvatarCustomization,
@@ -78,8 +81,10 @@ import {
   PLAZA_PERKS,
   NIGHT_WEATHER_PRESETS,
   setWalletChipsBridge,
+  setWalletAuthorityHandler,
   setWalletChangeListener,
   getSeasonalTokens,
+  setSeasonalTokens,
   awardActivityReward,
   purchasePerk,
   setChaosHourUntil,
@@ -1434,6 +1439,28 @@ $('btnJoin').onclick = () => {
   joinRoomConfig({ id: rawId, title, theme, passHash: pHash });
 };
 
+if ($('btnImportMapJson') && $('inImportMapFile')) {
+  $('btnImportMapJson').onclick = () => $('inImportMapFile').click();
+  $('inImportMapFile').onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = parseBuilderMapJson(await file.text());
+      if (!parsed.ok || !parsed.map) {
+        toast(`⚠️ Map JSON không hợp lệ: ${parsed.errors?.[0] || 'lỗi định dạng'}`);
+        return;
+      }
+      const m = parsed.map;
+      const rawId = slugifyRoom('map-' + (m.name || 'custom') + '-' + Math.floor(Math.random() * 90 + 10));
+      joinRoomConfig({ id: rawId, title: m.name || 'Phòng Map Tùy Chỉnh', theme: m.theme || 'christmas', passHash: '', customMap: m });
+    } catch {
+      toast('⚠️ Không đọc được tệp Map JSON.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+}
+
 function leaveCurrentRoom() {
   loopRunning = false;
   networkSync.reset();
@@ -1482,7 +1509,7 @@ function leaveCurrentRoom() {
 }
 
 let joinTimer = null;
-async function joinRoomConfig({ id, title, theme, passHash }) {
+async function joinRoomConfig({ id, title, theme, passHash, customMap = null }) {
   const name = $('inName').value.trim() || 'Bạn Mới ' + Math.floor(Math.random() * 900 + 100);
   $('inName').value = name;
   localStorage.setItem('gh_name', name);
@@ -1495,6 +1522,7 @@ async function joinRoomConfig({ id, title, theme, passHash }) {
   const off = OFFICIAL_ROOMS.find(o => o.id === roomName);
   roomTitle = title || off?.title || roomName;
   const selectedTheme = off ? off.theme : (roomName === SECRET_CASINO_ROOM ? 'casino' : (theme || 'christmas'));
+  const validCustom = customMap && validMap(customMap) ? { ...customMap, custom: true } : null;
   isKicked = false;
   gotState = false;
 
@@ -1508,8 +1536,8 @@ async function joinRoomConfig({ id, title, theme, passHash }) {
     name,
     title: savedTitle,
     hue: hueFor(name),
-    x: 14.5,
-    y: 18.5,
+    x: validCustom?.spawn?.[0] ?? 14.5,
+    y: validCustom?.spawn?.[1] ?? 18.5,
     r: Math.PI,
     h: 0,
     vy: 0,
@@ -1546,7 +1574,7 @@ async function joinRoomConfig({ id, title, theme, passHash }) {
       mutedNames: [],
       theme: selectedTheme,
       timeOfDay: 'day',
-      map: buildThemeMap(selectedTheme),
+      map: validCustom || buildThemeMap(selectedTheme),
       decor: [],
       cards: [],
       treeOrnaments: [
@@ -1566,12 +1594,12 @@ async function joinRoomConfig({ id, title, theme, passHash }) {
       mediaQueue: [],
       seasonalEvents: {},
     };
-    toast(`👑 Bạn đã mở phòng "${roomTitle}"${passHash ? ' (🔒 Có mật khẩu)' : ''}!`);
+    toast(`👑 Bạn đã mở phòng "${roomTitle}"${validCustom ? ' (🗺️ Map Tùy Chỉnh)' : ''}${passHash ? ' (🔒 Có mật khẩu)' : ''}!`);
     start();
   }, 950);
 }
 
-// Initialize Lobby Discovery & Check URL hash for direct room link
+// Initialize Lobby Discovery & Check URL hash for direct room link or Room Builder launch
 (async function initAppLobby() {
   const urlRoom = slugifyRoom(new URLSearchParams(location.hash.slice(1)).get('room') || '');
   if (urlRoom) {
@@ -1583,6 +1611,22 @@ async function joinRoomConfig({ id, title, theme, passHash }) {
     onDiscoverRequest: () => broadcastMyRoomToLobby(),
   });
   renderLobbyRooms();
+
+  try {
+    const qp = new URLSearchParams(location.search);
+    if (qp.get('customMap') === '1') {
+      const raw = localStorage.getItem('gh_pending_custom_map');
+      localStorage.removeItem('gh_pending_custom_map');
+      if (raw) {
+        const parsed = parseBuilderMapJson(raw);
+        if (parsed.ok && parsed.map) {
+          const m = parsed.map;
+          const rid = slugifyRoom('builder-' + (m.name || 'map') + '-' + Math.floor(Math.random() * 90 + 10));
+          joinRoomConfig({ id: rid, title: m.name || 'Map Room Builder', theme: m.theme || 'christmas', passHash: '', customMap: m });
+        }
+      }
+    }
+  } catch {}
 })();
 
 window.addEventListener('hashchange', () => {
@@ -1676,11 +1720,23 @@ async function start() {
   if (authorityClient.enabled) {
     try {
       await authorityClient.connect({ roomId: roomName, theme: state.theme, name: me.name, memberId: net.selfId, host: isHost() });
-      toast('🔒 Đã kết nối máy chủ tiến trình bền vững.');
+      setCasinoAuthorityHandler((req) => authorityClient.submitCasinoWager(req));
+      setWalletAuthorityHandler((req) => authorityClient.submitWalletAction(req));
+      authorityClient.getWallet().then((w) => {
+        if (w && typeof w.chips === 'number') syncExternalBalance(w.chips);
+        if (w && typeof w.tokens === 'number') setSeasonalTokens(w.tokens);
+        updateUnifiedWalletUI();
+      }).catch(() => {});
+      toast('🔒 Đã kết nối máy chủ tiến trình & xác thực cược Casino bền vững.');
     } catch (error) {
+      setCasinoAuthorityHandler(null);
+      setWalletAuthorityHandler(null);
       console.error('[Authority] Persistent room service unavailable:', error);
       toast('⚠️ Máy chủ tiến trình chưa sẵn sàng. Hoạt động lưu tiến trình đang tạm khóa.');
     }
+  } else {
+    setCasinoAuthorityHandler(null);
+    setWalletAuthorityHandler(null);
   }
   net.send('hello', pubInfo());
   applyMedia(state.mediaCurrent);
@@ -2170,6 +2226,27 @@ function applyOp(op, senderId = null) {
           toast(`🗺️ Chủ phòng đã chuyển chủ đề sang: ${THEMES[op.theme].name}`);
         }
       }
+      break;
+    }
+    case 'custom_map': {
+      if (!state?.hostId || senderId !== state.hostId) return;
+      if (!validMap(op.map)) return;
+      const cleanMap = { ...op.map, custom: true };
+      const nextTheme = THEMES[cleanMap.theme] ? cleanMap.theme : state.theme;
+      state.theme = nextTheme;
+      state.map = cleanMap;
+      state.decor = [];
+      leaveSeat();
+      playBgm(nextTheme);
+      world.sync(state, roomName);
+      minigames?.setTheme(nextTheme, state.map);
+      seasonalActivities?.setTheme(nextTheme);
+      if (Array.isArray(cleanMap.spawn) && cleanMap.spawn.length >= 2) {
+        me.x = cleanMap.spawn[0];
+        me.y = cleanMap.spawn[1];
+        me.h = 0;
+      }
+      toast(`🗺️ Chủ phòng đã nạp Bản Đồ Tùy Chỉnh: ${cleanMap.name || 'Custom Map'}!`);
       break;
     }
     case 'setPass': {

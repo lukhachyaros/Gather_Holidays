@@ -216,6 +216,196 @@ export function applyAuthoritativeEvent(room, user, op, now = Date.now()) {
   return true;
 }
 
+// ----------------------------------------------------------------------------
+// AUTHORITATIVE SERVER-SIDE CASINO & CANONICAL WALLET LEDGER (STAGE 4)
+// Persisted on room.wallets WITHOUT mutating room.seq (preserves seasonal sync).
+// ----------------------------------------------------------------------------
+const MAX_CASINO_PAYOUT = 2000;
+const ROULETTE_REDS = new Set([1,3,5,7,9,12,14,16,18,19,21,23,25,27,30,32,34,36]);
+const SLOT_SYMBOLS = ['🍒', '🍋', '🍇', '🔔', '💎', '7️⃣'];
+const PLINKO_MULTS = [5, 3, 2, 1.2, 0.5, 0.2, 0.5, 1.2, 2, 3, 5];
+
+function ensureMemberWallet(room, userId) {
+  room.wallets ||= {};
+  if (!room.wallets[userId]) {
+    room.wallets[userId] = { chips: 1000, tokens: 0, lastPlinkoAt: 0, lastRewardAt: 0, blackjack: null };
+  }
+  return room.wallets[userId];
+}
+
+function drawCardValue() {
+  const rank = randomInt(1, 14); // 1=A, 11=J, 12=Q, 13=K
+  return rank;
+}
+
+function handTotal(cards) {
+  let total = 0;
+  let aces = 0;
+  for (const r of cards) {
+    if (r === 1) { total += 11; aces++; }
+    else total += Math.min(10, r);
+  }
+  while (total > 21 && aces > 0) {
+    total -= 10;
+    aces--;
+  }
+  return total;
+}
+
+export function resolveAuthoritativeCasinoWager(room, user, body = {}, now = Date.now()) {
+  if (!room || !user) return { ok: false, status: 401, error: 'unauthorized' };
+  const wallet = ensureMemberWallet(room, user.id);
+  const game = String(body.game || '');
+
+  if (game === 'blackjack_hit' || game === 'blackjack_stand') {
+    const bj = wallet.blackjack;
+    if (!bj || !bj.active) return { ok: false, status: 422, error: 'no active blackjack hand' };
+    if (game === 'blackjack_hit') {
+      bj.player.push(drawCardValue());
+      const pTot = handTotal(bj.player);
+      if (pTot > 21) {
+        bj.active = false;
+        return { ok: true, game, status: 'bust', player: bj.player, dealer: bj.dealer, playerTotal: pTot, dealerTotal: handTotal(bj.dealer), payout: 0, balance: wallet.chips };
+      }
+      return { ok: true, game, status: 'playing', player: bj.player, dealer: [bj.dealer[0]], playerTotal: pTot, payout: 0, balance: wallet.chips };
+    }
+    // Stand: dealer draws to 17
+    while (handTotal(bj.dealer) < 17) bj.dealer.push(drawCardValue());
+    const pTot = handTotal(bj.player);
+    const dTot = handTotal(bj.dealer);
+    bj.active = false;
+    let payout = 0;
+    let outcome = 'lose';
+    if (dTot > 21 || pTot > dTot) {
+      payout = Math.min(MAX_CASINO_PAYOUT, Math.floor(bj.bet * 2));
+      outcome = 'win';
+    } else if (pTot === dTot) {
+      payout = bj.bet;
+      outcome = 'push';
+    }
+    wallet.chips += payout;
+    return { ok: true, game, status: outcome, player: bj.player, dealer: bj.dealer, playerTotal: pTot, dealerTotal: dTot, payout, isJackpot: payout >= 1500, balance: wallet.chips };
+  }
+
+  const bet = Math.floor(Number(body.bet) || 0);
+  if (!Number.isFinite(bet) || bet < 1 || bet > MAX_CASINO_PAYOUT) {
+    return { ok: false, status: 400, error: 'invalid bet amount' };
+  }
+  if (wallet.chips < bet) {
+    return { ok: false, status: 422, error: 'insufficient chips', balance: wallet.chips };
+  }
+
+  if (game === 'plinko') {
+    if (now - (wallet.lastPlinkoAt || 0) < 500) {
+      return { ok: false, status: 429, error: 'plinko cooldown active', balance: wallet.chips };
+    }
+    wallet.lastPlinkoAt = now;
+    wallet.chips -= bet;
+    const seed = randomInt(1, 0x7fffffff);
+    let binIdx = 0;
+    for (let step = 0; step < 10; step++) binIdx += randomInt(2); // 0..10 binomial
+    const mult = PLINKO_MULTS[binIdx] ?? 0.2;
+    const payout = Math.min(MAX_CASINO_PAYOUT, Math.floor(bet * mult));
+    wallet.chips += payout;
+    return {
+      ok: true,
+      game,
+      seed,
+      binIdx,
+      multiplier: mult,
+      multLabel: `${mult}x`,
+      payout,
+      won: payout >= bet,
+      isJackpot: mult >= 5,
+      balance: wallet.chips,
+    };
+  }
+
+  if (game === 'roulette') {
+    const pick = body.pick;
+    const validStr = ['red', 'black', 'green', 'even', 'odd'].includes(pick);
+    const numPick = Number.isInteger(pick) && pick >= 0 && pick <= 36;
+    if (!validStr && !numPick) return { ok: false, status: 400, error: 'invalid roulette pick' };
+    wallet.chips -= bet;
+    const result = randomInt(37);
+    let mult = 0;
+    if (numPick && pick === result) mult = 36;
+    else if (pick === 'green' && result === 0) mult = 14;
+    else if (pick === 'red' && ROULETTE_REDS.has(result)) mult = 2;
+    else if (pick === 'black' && result !== 0 && !ROULETTE_REDS.has(result)) mult = 2;
+    else if (pick === 'even' && result !== 0 && result % 2 === 0) mult = 2;
+    else if (pick === 'odd' && result % 2 === 1) mult = 2;
+    const payout = Math.min(MAX_CASINO_PAYOUT, Math.floor(bet * mult));
+    wallet.chips += payout;
+    return { ok: true, game, result, won: payout > 0, payout, isJackpot: payout >= 1500, balance: wallet.chips };
+  }
+
+  if (game === 'duck_derby') {
+    const duckIndex = Math.floor(Number(body.duckIndex));
+    if (!Number.isInteger(duckIndex) || duckIndex < 0 || duckIndex > 3) {
+      return { ok: false, status: 400, error: 'invalid duck index' };
+    }
+    wallet.chips -= bet;
+    const winner = randomInt(4);
+    const won = winner === duckIndex;
+    const payout = won ? Math.min(MAX_CASINO_PAYOUT, Math.floor(bet * 3.5)) : 0;
+    wallet.chips += payout;
+    return { ok: true, game, winner, won, payout, isJackpot: payout >= 1500, balance: wallet.chips };
+  }
+
+  if (game === 'slot_machine') {
+    wallet.chips -= bet;
+    const reels = [
+      SLOT_SYMBOLS[randomInt(SLOT_SYMBOLS.length)],
+      SLOT_SYMBOLS[randomInt(SLOT_SYMBOLS.length)],
+      SLOT_SYMBOLS[randomInt(SLOT_SYMBOLS.length)],
+    ];
+    let mult = 0;
+    if (reels[0] === reels[1] && reels[1] === reels[2]) {
+      mult = reels[0] === '7️⃣' ? 25 : reels[0] === '💎' ? 15 : reels[0] === '🔔' ? 8 : 5;
+    } else if (reels[0] === reels[1] || reels[1] === reels[2] || reels[0] === reels[2]) {
+      mult = 1.5;
+    }
+    const payout = Math.min(MAX_CASINO_PAYOUT, Math.floor(bet * mult));
+    wallet.chips += payout;
+    return { ok: true, game, reels, won: payout > 0, payout, isJackpot: mult >= 15, balance: wallet.chips };
+  }
+
+  if (game === 'blackjack_deal') {
+    wallet.chips -= bet;
+    const player = [drawCardValue(), drawCardValue()];
+    const dealer = [drawCardValue(), drawCardValue()];
+    const pTot = handTotal(player);
+    if (pTot === 21) {
+      const payout = Math.min(MAX_CASINO_PAYOUT, Math.floor(bet * 2.5));
+      wallet.chips += payout;
+      wallet.blackjack = { active: false, bet, player, dealer };
+      return { ok: true, game, status: 'blackjack', player, dealer, playerTotal: 21, dealerTotal: handTotal(dealer), payout, isJackpot: true, balance: wallet.chips };
+    }
+    wallet.blackjack = { active: true, bet, player, dealer };
+    return { ok: true, game, status: 'playing', player, dealer: [dealer[0]], playerTotal: pTot, payout: 0, balance: wallet.chips };
+  }
+
+  return { ok: false, status: 400, error: 'unsupported casino game' };
+}
+
+function applyAuthoritativeWalletAction(room, user, body = {}, now = Date.now()) {
+  const wallet = ensureMemberWallet(room, user.id);
+  const action = String(body.action || '');
+  if (action === 'reward') {
+    if (now - (wallet.lastRewardAt || 0) < 400) {
+      return { ok: false, status: 429, error: 'reward rate limited', chips: wallet.chips, tokens: wallet.tokens };
+    }
+    wallet.lastRewardAt = now;
+    const tokensAdded = Math.max(0, Math.min(100, Math.floor(Number(body.tokensAdded) || 0)));
+    const chipsAdded = Math.max(0, Math.min(250, Math.floor(Number(body.chipsAdded) || 0)));
+    wallet.tokens += tokensAdded;
+    wallet.chips += chipsAdded;
+    return { ok: true, chips: wallet.chips, tokens: wallet.tokens };
+  }
+  return { ok: false, status: 400, error: 'invalid wallet action' };
+}
+
 export async function createAuthorityServer({ dataPath = resolve('data/rooms.json'), allowedOrigin = '*', clock = Date.now } = {}) {
   const file = resolve(dataPath);
   let rooms = {};
@@ -279,6 +469,26 @@ export async function createAuthorityServer({ dataPath = resolve('data/rooms.jso
         const body = await readBody();
         if (!applyAuthoritativeEvent(room, user, body.operation, clock())) return send(422, { error: 'operation rejected' });
         room.updatedAt = clock(); await persist(); return send(200, { theme: room.theme, seq: room.seq, seasonalEvents: publicSeasonalEvents(room, user.id) });
+      }
+      if (req.method === 'GET' && parts[3] === 'wallet') {
+        const w = ensureMemberWallet(room, user.id);
+        return send(200, { chips: w.chips, tokens: w.tokens });
+      }
+      if (req.method === 'POST' && parts[3] === 'casino' && parts[4] === 'wager') {
+        const body = await readBody();
+        const result = resolveAuthoritativeCasinoWager(room, user, body, clock());
+        if (!result.ok) return send(result.status || 422, result);
+        room.updatedAt = clock();
+        await persist();
+        return send(200, result);
+      }
+      if (req.method === 'POST' && parts[3] === 'wallet' && parts[4] === 'reward') {
+        const body = await readBody();
+        const result = applyAuthoritativeWalletAction(room, user, body, clock());
+        if (!result.ok) return send(result.status || 422, result);
+        room.updatedAt = clock();
+        await persist();
+        return send(200, result);
       }
       return send(404, { error: 'not found' });
     } catch (error) { return send(error.message === 'body too large' ? 413 : 400, { error: error.message || 'bad request' }); }

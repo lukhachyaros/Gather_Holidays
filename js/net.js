@@ -3,6 +3,8 @@
 // 2. Fixed Trystero WebRTC P2P mesh ([send, receive] = room.makeAction)
 // 3. BroadcastChannel + localStorage (0ms same-browser multi-tab sync)
 
+import { encodePositionPacket, decodePositionPacket } from './net-protocol.js';
+
 const APP_PREFIX = 'gather-holidays-3d-v3';
 const LOBBY_STORAGE_KEY = 'gh_lobby_rooms_v3';
 const ROOM_TTL_MS = 18000;
@@ -157,8 +159,9 @@ function createMqttClient(brokerUrl, { onConnect, onMessage, onStatusChange }) {
           const topic = dec.decode(buf.subarray(tStart, tStart + tLen));
           const pStart = tStart + tLen + (qos > 0 ? 2 : 0);
           const payloadBytes = buf.subarray(pStart, pktEnd);
-          const text = payloadBytes.length ? dec.decode(payloadBytes) : '';
-          onMessage?.(topic, text);
+          const isBinTopic = topic.endsWith('/posb');
+          const text = !isBinTopic && payloadBytes.length ? dec.decode(payloadBytes) : '';
+          onMessage?.(topic, text, payloadBytes);
         }
         offset = pktEnd;
       }
@@ -189,7 +192,9 @@ function createMqttClient(brokerUrl, { onConnect, onMessage, onStatusChange }) {
     },
     publish(topic, dataObjOrNull, retain = false) {
       const bytes =
-        dataObjOrNull === null || dataObjOrNull === ''
+        dataObjOrNull instanceof Uint8Array
+          ? dataObjOrNull
+          : dataObjOrNull === null || dataObjOrNull === ''
           ? new Uint8Array(0)
           : enc.encode(typeof dataObjOrNull === 'string' ? dataObjOrNull : JSON.stringify(dataObjOrNull));
       if (connected) {
@@ -213,11 +218,12 @@ function createMqttClient(brokerUrl, { onConnect, onMessage, onStatusChange }) {
 class MqttBus {
   constructor() {
     this.handlers = new Set();
+    this.binaryHandlers = new Set();
     this.statusHandlers = new Set();
     this.seenMids = new Set();
     this.clients = MQTT_BROKERS.map(url =>
       createMqttClient(url, {
-        onMessage: (topic, text) => this._handleIncoming(topic, text),
+        onMessage: (topic, text, rawBytes) => this._handleIncoming(topic, text, rawBytes),
         onStatusChange: () => {
           const online = this.isAnyConnected();
           for (const fn of this.statusHandlers) fn(online);
@@ -235,7 +241,23 @@ class MqttBus {
     return this.isAnyConnected();
   }
 
-  _handleIncoming(topic, text) {
+  _rememberMid(midKey) {
+    if (this.seenMids.has(midKey)) return false;
+    this.seenMids.add(midKey);
+    if (this.seenMids.size > 2000) {
+      const first = this.seenMids.values().next().value;
+      this.seenMids.delete(first);
+    }
+    return true;
+  }
+
+  _handleIncoming(topic, text, rawBytes) {
+    if (topic.endsWith('/posb') && rawBytes && rawBytes.byteLength >= 24) {
+      // Copy slice into an aligned buffer for fast Float32Array decoding
+      const copy = new Uint8Array(rawBytes);
+      for (const fn of this.binaryHandlers) fn(topic, copy);
+      return;
+    }
     if (!text) {
       // Empty retained message = room removed
       for (const fn of this.handlers) fn(topic, null);
@@ -248,12 +270,7 @@ class MqttBus {
       return;
     }
     if (parsed && parsed._mid) {
-      if (this.seenMids.has(parsed._mid)) return;
-      this.seenMids.add(parsed._mid);
-      if (this.seenMids.size > 2000) {
-        const first = this.seenMids.values().next().value;
-        this.seenMids.delete(first);
-      }
+      if (!this._rememberMid(parsed._mid)) return;
     }
     for (const fn of this.handlers) fn(topic, parsed);
   }
@@ -271,13 +288,24 @@ class MqttBus {
       ...payload,
       _mid: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
     };
-    this.seenMids.add(msg._mid);
+    this._rememberMid(msg._mid);
     this.clients.forEach(c => c.publish(topic, msg, retain));
+  }
+
+  publishBinary(topic, uint8Bytes, dedupKey = null) {
+    if (!(uint8Bytes instanceof Uint8Array)) return;
+    if (dedupKey) this._rememberMid(dedupKey);
+    this.clients.forEach(c => c.publish(topic, uint8Bytes, false));
   }
 
   onMessage(fn) {
     this.handlers.add(fn);
     return () => this.handlers.delete(fn);
+  }
+
+  onBinaryMessage(fn) {
+    this.binaryHandlers.add(fn);
+    return () => this.binaryHandlers.delete(fn);
   }
 
   isAnyConnected() {
@@ -490,7 +518,23 @@ export async function connect(roomId, handlers) {
   const selfId = 'p-' + Math.random().toString(36).slice(2, 10);
   let online = false;
   const roomTopic = `${APP_PREFIX}/room/${roomId}/msg`;
+  const posBinTopic = `${APP_PREFIX}/room/${roomId}/posb`;
   const stateRetainTopic = `${APP_PREFIX}/room/${roomId}/state`;
+  let posSeq = (Math.random() * 0xffff) >>> 0;
+  const seenPosMids = new Set();
+
+  const handleBinaryPos = (rawBytes) => {
+    const decoded = decodePositionPacket(rawBytes);
+    if (!decoded || !decoded.senderId || decoded.senderId === selfId) return;
+    const key = `${decoded.senderId}:${decoded.mid}`;
+    if (seenPosMids.has(key)) return;
+    seenPosMids.add(key);
+    if (seenPosMids.size > 1500) {
+      const first = seenPosMids.values().next().value;
+      seenPosMids.delete(first);
+    }
+    handlers.pos?.(decoded.data, decoded.senderId);
+  };
 
   // 1. Instant Local BroadcastChannel
   let bc = null;
@@ -499,6 +543,10 @@ export async function connect(roomId, handlers) {
     online = true;
     bc.onmessage = ev => {
       const msg = ev.data;
+      if (msg instanceof Uint8Array || msg instanceof ArrayBuffer) {
+        handleBinaryPos(msg);
+        return;
+      }
       if (!msg || msg.from === selfId) return;
       if (msg.target && msg.target !== selfId) return;
       if (msg.type === '__join') handlers.join?.(msg.from);
@@ -507,12 +555,14 @@ export async function connect(roomId, handlers) {
     };
   } catch {}
 
-  // 2. Global WSS MQTT Room Channel
+  // 2. Global WSS MQTT Room Channel (JSON events + Float32Array Binary Positions)
   const bus = getBus();
   let unsubBus = null;
+  let unsubBin = null;
   if (bus) {
     online = true;
     bus.subscribe(roomTopic);
+    bus.subscribe(posBinTopic);
     bus.subscribe(stateRetainTopic);
     unsubBus = bus.onMessage((topic, msg) => {
       if (!msg || msg.from === selfId) return;
@@ -527,6 +577,9 @@ export async function connect(roomId, handlers) {
       if (msg.type === '__join') handlers.join?.(msg.from);
       else if (msg.type === '__leave') handlers.leave?.(msg.from);
       else handlers[msg.type]?.(msg.data, msg.from);
+    });
+    unsubBin = bus.onBinaryMessage((topic, rawBytes) => {
+      if (topic === posBinTopic) handleBinaryPos(rawBytes);
     });
   }
 
@@ -561,6 +614,17 @@ export async function connect(roomId, handlers) {
         bus?.publish(stateRetainTopic, { state: data, from: selfId, sentAt: Date.now() }, true);
       }
     },
+    sendPos: (cur, { legacyFallback = false } = {}) => {
+      posSeq = (posSeq + 1) >>> 0;
+      const packet = encodePositionPacket(cur, selfId, posSeq);
+      try {
+        bc?.postMessage(packet);
+      } catch {}
+      bus?.publishBinary(posBinTopic, packet);
+      if (legacyFallback) {
+        bus?.publish(roomTopic, { type: 'pos', data: cur, from: selfId }, false);
+      }
+    },
     clearRetainedState: () => {
       bus?.publish(stateRetainTopic, { closed: true, from: selfId }, true);
       bus?.publish(stateRetainTopic, null, true);
@@ -568,6 +632,7 @@ export async function connect(roomId, handlers) {
     leave: () => {
       window.removeEventListener('beforeunload', onUnload);
       unsubBus?.();
+      unsubBin?.();
       try {
         bc?.postMessage({ type: '__leave', from: selfId });
         bc?.close();

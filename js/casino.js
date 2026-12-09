@@ -995,7 +995,7 @@ export function openRoulette() {
   };
 
   // Spin Logic
-  modal.querySelector('#btnSpinRoulette').onclick = () => {
+  modal.querySelector('#btnSpinRoulette').onclick = async () => {
     if (isSpinning) return;
     if (activeCasinoTable?.game === 'roulette' &&
         activeCasinoTable.hostId !== getCasinoPlayer().id) {
@@ -1007,8 +1007,22 @@ export function openRoulette() {
       return;
     }
 
-    // Random Winning Number (0-36)
-    const winningNum = Math.floor(Math.random() * 37);
+    let winningNum = Math.floor(Math.random() * 37);
+    if (casinoAuthorityHandler) {
+      try {
+        const firstEntry = [...bets.entries()][0];
+        const pick = /^\d+$/.test(firstEntry[0]) ? Number(firstEntry[0]) : firstEntry[0];
+        const totalBet = [...bets.values()].reduce((a, b) => a + b, 0);
+        const authRes = await casinoAuthorityHandler({ game: 'roulette', bet: totalBet, pick });
+        if (authRes && Number.isInteger(authRes.result)) {
+          winningNum = authRes.result;
+          if (typeof authRes.balance === 'number') syncExternalBalance(authRes.balance);
+        }
+      } catch (err) {
+        toastRef?.(`⚠️ Máy chủ xác thực cược: ${err?.message || 'lỗi kết nối'}`);
+        return;
+      }
+    }
 
     // Broadcast spin to all peers in the room
     broadcastCasinoPlay('roulette', 'spin', { subAction: 'spin', winningNum });
@@ -1270,19 +1284,30 @@ export function openDuckDerby() {
     },
   };
 
-  modal.querySelector('#btnStartDuckRace').onclick = () => {
+  modal.querySelector('#btnStartDuckRace').onclick = async () => {
     if (isRacing) return;
     if (activeCasinoTable?.game === 'duck_derby' &&
         activeCasinoTable.hostId !== getCasinoPlayer().id) {
       toastRef?.('Chủ bàn sẽ bắt đầu cuộc đua Duck Derby chung.');
       return;
     }
-    if (!spendCoins(betAmount)) {
+
+    let winningDuck = Math.floor(Math.random() * ducks.length);
+    if (casinoAuthorityHandler) {
+      try {
+        const authRes = await casinoAuthorityHandler({ game: 'duck_derby', bet: betAmount, duckIndex: chosenDuckIdx });
+        if (authRes && Number.isInteger(authRes.winner)) {
+          winningDuck = authRes.winner;
+          if (typeof authRes.balance === 'number') syncExternalBalance(authRes.balance);
+        }
+      } catch (err) {
+        toastRef?.(`⚠️ Máy chủ xác thực cược: ${err?.message || 'lỗi kết nối'}`);
+        return;
+      }
+    } else if (!spendCoins(betAmount)) {
       toastRef?.('⚠️ Bạn không đủ Xu để đặt cược!');
       return;
     }
-
-    const winningDuck = Math.floor(Math.random() * ducks.length);
 
     // Broadcast race start to all peers in the room
     broadcastCasinoPlay('duck_derby', ducks[chosenDuckIdx]?.name || 'Vịt', {
@@ -1922,11 +1947,34 @@ export function openSlotMachine() {
     };
   });
 
-  const doSpin = () => {
+  const doSpin = async () => {
     if (isSpinning) return;
-    if (!spendCoins(betAmount)) {
-      toastRef?.('⚠️ Bạn không đủ Xu để quay Slot!');
-      return;
+    let results = [
+      symbols[Math.floor(Math.random() * symbols.length)],
+      symbols[Math.floor(Math.random() * symbols.length)],
+      symbols[Math.floor(Math.random() * symbols.length)],
+    ];
+    if (casinoAuthorityHandler) {
+      try {
+        const authRes = await casinoAuthorityHandler({ game: 'slot_machine', bet: betAmount });
+        if (authRes && Array.isArray(authRes.reels) && authRes.reels.length === 3) {
+          results = authRes.reels;
+          if (typeof authRes.balance === 'number') syncExternalBalance(authRes.balance);
+        }
+      } catch (err) {
+        toastRef?.(`⚠️ Máy chủ xác thực cược: ${err?.message || 'lỗi kết nối'}`);
+        return;
+      }
+    } else {
+      if (!spendCoins(betAmount)) {
+        toastRef?.('⚠️ Bạn không đủ Xu để quay Slot!');
+        return;
+      }
+      if (Math.random() < 0.005) {
+        results[0] = results[1] = results[2] = '7️⃣';
+      } else if (Math.random() < 0.08) {
+        results[0] = results[1] = '💎';
+      }
     }
 
     isSpinning = true;
@@ -1946,18 +1994,6 @@ export function openSlotMachine() {
 
     // Reels roll animation
     const reels = [modal.querySelector('#reel0'), modal.querySelector('#reel1'), modal.querySelector('#reel2')];
-    const results = [
-      symbols[Math.floor(Math.random() * symbols.length)],
-      symbols[Math.floor(Math.random() * symbols.length)],
-      symbols[Math.floor(Math.random() * symbols.length)],
-    ];
-
-    // Balanced jackpot chance (2.5% for 777, 8% for diamonds)
-    if (Math.random() < 0.005) {
-      results[0] = results[1] = results[2] = '7️⃣';
-    } else if (Math.random() < 0.08) {
-      results[0] = results[1] = '💎';
-    }
 
     const intervals = reels.map((reel, idx) => {
       return setInterval(() => {

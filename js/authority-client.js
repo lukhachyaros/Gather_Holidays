@@ -116,6 +116,21 @@ export class SeasonalAuthorityClient {
     return true;
   }
 
+  async getWallet() {
+    if (!this.connected) return null;
+    return this.request(`/v1/rooms/${encodeURIComponent(this.roomId)}/wallet`);
+  }
+
+  async submitCasinoWager(payload) {
+    if (!this.connected) return null;
+    return this.request(`/v1/rooms/${encodeURIComponent(this.roomId)}/casino/wager`, { method: 'POST', body: payload });
+  }
+
+  async submitWalletAction(payload) {
+    if (!this.connected) return null;
+    return this.request(`/v1/rooms/${encodeURIComponent(this.roomId)}/wallet/reward`, { method: 'POST', body: payload });
+  }
+
   beginPolling() {
     clearInterval(this.timer);
     this.timer = setInterval(() => this.poll(), 1500);
