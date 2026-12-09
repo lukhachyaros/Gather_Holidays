@@ -10,6 +10,7 @@ import { playSfx } from './audio.js';
 import { buildAerialRing } from './props.js';
 import { createDragon } from './dragon.js';
 import { HALLOWEEN_LANTERN_PARRY, isHalloweenLanternParryWindowOpen } from './minigame-rules.js';
+import { ObjectPool, InstancedSparkPool } from './engine/ObjectPool.js';
 
 const TILE = 2;
 
@@ -220,6 +221,45 @@ export class MinigameManager {
       safeBorder: new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.45 }),
     };
 
+    // Zero-GC Object Pools for snowballs, Cupid arrows, firecrackers & sparks
+    this.projectilePools = {
+      snowball: new ObjectPool(
+        () => {
+          const m = new THREE.Mesh(this.geos.snowball, this.mats.snow);
+          m.visible = false;
+          this.group.add(m);
+          return m;
+        },
+        (m) => { m.visible = true; m.rotation.set(0, 0, 0); },
+        8
+      ),
+      cupid: new ObjectPool(
+        () => {
+          const g = new THREE.Group();
+          const shaft = new THREE.Mesh(this.geos.arrowShaft, this.mats.pink);
+          const head = new THREE.Mesh(this.geos.heartHead, this.mats.pink);
+          head.position.z = 0.42;
+          g.add(shaft, head);
+          g.visible = false;
+          this.group.add(g);
+          return g;
+        },
+        (g) => { g.visible = true; g.rotation.set(0, 0, 0); },
+        8
+      ),
+      firecracker: new ObjectPool(
+        () => {
+          const m = new THREE.Mesh(this.geos.firecracker, this.mats.redFirecracker);
+          m.visible = false;
+          this.group.add(m);
+          return m;
+        },
+        (m) => { m.visible = true; m.rotation.set(0, 0, 0); },
+        6
+      ),
+    };
+    this.sparkPool = new InstancedSparkPool(this.group, { maxCount: 256, radius: 0.1 });
+
     // Build the 3D Safe Zone visual barrier
     this.buildSafeZoneField();
   }
@@ -285,17 +325,23 @@ export class MinigameManager {
 
   clearAll() {
     for (const p of this.projectiles) {
-      if (p.mesh) this.group.remove(p.mesh);
+      if (p.mesh) {
+        const pool = this.projectilePools?.[p.type];
+        if (pool) pool.release(p.mesh);
+        else this.group.remove(p.mesh);
+      }
     }
     for (const pt of this.particles) {
       if (pt.mesh) this.group.remove(pt.mesh);
     }
+    this.sparkPool?.clear();
     if (this.vampireHunt?.circleMesh) {
       this.group.remove(this.vampireHunt.circleMesh);
     }
     if (this.dragon?.group) {
       this.group.remove(this.dragon.group);
     }
+    this.clearFlightRings();
     this.projectiles = [];
     this.particles = [];
     this.vampireHunt = null;
@@ -569,35 +615,39 @@ export class MinigameManager {
   // SPAWN PROJECTILE (STRAIGHT HIGH-SPEED FPS TRAJECTORY)
   // --------------------------------------------------------------------------
   spawnProjectile(data, type) {
-    let mesh;
-    if (type === 'snowball') {
-      mesh = new THREE.Mesh(this.geos.snowball, this.mats.snow);
-    } else if (type === 'cupid') {
-      mesh = new THREE.Group();
-      const shaft = new THREE.Mesh(this.geos.arrowShaft, this.mats.pink);
-      const head = new THREE.Mesh(this.geos.heartHead, this.mats.pink);
-      head.position.z = 0.42;
-      mesh.add(shaft, head);
-    } else if (type === 'firecracker') {
-      mesh = new THREE.Mesh(this.geos.firecracker, this.mats.redFirecracker);
+    const pool = this.projectilePools?.[type];
+    let mesh = pool ? pool.acquire() : null;
+    if (!mesh) {
+      if (type === 'snowball') {
+        mesh = new THREE.Mesh(this.geos.snowball, this.mats.snow);
+      } else if (type === 'cupid') {
+        mesh = new THREE.Group();
+        const shaft = new THREE.Mesh(this.geos.arrowShaft, this.mats.pink);
+        const head = new THREE.Mesh(this.geos.heartHead, this.mats.pink);
+        head.position.z = 0.42;
+        mesh.add(shaft, head);
+      } else if (type === 'firecracker') {
+        mesh = new THREE.Mesh(this.geos.firecracker, this.mats.redFirecracker);
+      }
+      if (mesh) this.group.add(mesh);
     }
 
     if (!mesh) return;
+    mesh.visible = true;
     mesh.position.set(data.sx, data.sy, data.sz);
     mesh.lookAt(data.tx, data.ty, data.tz);
-    this.group.add(mesh);
 
     const dx = data.tx - data.sx;
     const dy = data.ty - data.sy;
     const dz = data.tz - data.sz;
     const dist = Math.hypot(dx, dy, dz);
-    // Fast high-speed muzzle velocity (38 m/s)
     const speed = type === 'firecracker' ? 32 : 40;
     const duration = Math.max(0.18, dist / speed);
 
     this.projectiles.push({
       type,
       mesh,
+      pooled: !!pool,
       data,
       startX: data.sx,
       startY: data.sy,
@@ -698,26 +748,20 @@ export class MinigameManager {
     this.group.add(flash);
     setTimeout(() => this.group.remove(flash), 400);
 
-    // 32 sparkling star particles radiating outwards
-    const mats = [this.mats.sparkGold, this.mats.sparkRed, this.mats.sparkGreen, this.mats.sparkPink];
-    for (let i = 0; i < 32; i++) {
-      const theta = Math.random() * Math.PI * 2;
-      const phi = (Math.random() - 0.5) * Math.PI;
-      const spd = 4.5 + Math.random() * 6.5;
-
-      const pMesh = new THREE.Mesh(this.geos.spark, mats[i % mats.length]);
-      pMesh.position.set(x, y, z);
-      this.group.add(pMesh);
-
-      this.particles.push({
-        mesh: pMesh,
-        vx: Math.cos(phi) * Math.cos(theta) * spd,
-        vy: Math.sin(phi) * spd + 2.0,
-        vz: Math.cos(phi) * Math.sin(theta) * spd,
-        life: 0,
-        maxLife: 0.8 + Math.random() * 0.4,
-      });
-    }
+    // 32 sparkling star particles via zero-GC InstancedSparkPool
+    this.sparkPool?.burst(
+      { x, y, z },
+      {
+        count: 32,
+        colors: [0xffdd44, 0xff2222, 0x22ee66, 0xff44aa],
+        speedMin: 4.5,
+        speedMax: 11.0,
+        upBias: 2.0,
+        maxLife: 1.0,
+        scale: 1.0,
+        gravity: -9.8,
+      }
+    );
 
     // Check hit against Golden Dragon
     if (this.dragon?.group) {
@@ -929,7 +973,17 @@ export class MinigameManager {
 
   clearFlightRings() {
     for (const r of this.flightRings) {
-      if (r) this.group.remove(r);
+      if (!r) continue;
+      this.group.remove(r);
+      r.traverse((child) => {
+        if (child.isMesh) {
+          if (child.geometry && !child.geometry.userData?.shared) child.geometry.dispose();
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          for (const m of mats) {
+            if (m && !m.userData?.shared) m.dispose();
+          }
+        }
+      });
     }
     this.flightRings = [];
   }
@@ -1085,14 +1139,18 @@ export class MinigameManager {
     // 2. Halloween Vampire AI
     this.updateVampireAI(now, dt);
 
-    // 3. Update Flying Projectiles (Straight High-Speed Trajectory)
+    // 3. Update Flying Projectiles (Straight High-Speed Trajectory, zero-GC pooled)
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
       p.progress += dt / p.duration;
 
       if (p.progress >= 1.0) {
-        if (p.mesh) this.group.remove(p.mesh);
         this.checkProjectileImpact(p);
+        if (p.mesh) {
+          const pool = p.pooled ? this.projectilePools?.[p.type] : null;
+          if (pool) pool.release(p.mesh);
+          else this.group.remove(p.mesh);
+        }
         this.projectiles.splice(i, 1);
         continue;
       }
@@ -1117,14 +1175,19 @@ export class MinigameManager {
       if (me && p.data.fromName !== me.name) {
         const hitDist = Math.hypot(curX - me.x * TILE, curZ - me.y * TILE);
         if (hitDist < 0.85 && Math.abs(curY - (me.h + 0.9)) < 1.1) {
-          if (p.mesh) this.group.remove(p.mesh);
           this.checkProjectileImpact(p);
+          if (p.mesh) {
+            const pool = p.pooled ? this.projectilePools?.[p.type] : null;
+            if (pool) pool.release(p.mesh);
+            else this.group.remove(p.mesh);
+          }
           this.projectiles.splice(i, 1);
         }
       }
     }
 
-    // 4. Update Firework Particles (Tet)
+    // 4. Update Pooled Firework & Impact Particles
+    this.sparkPool?.update(dt);
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i];
       pt.life += dt;

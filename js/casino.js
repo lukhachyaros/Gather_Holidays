@@ -8,6 +8,8 @@
 // ============================================================================
 
 import { playSfx } from './audio.js';
+import { ObjectPool } from './engine/ObjectPool.js';
+import { getSimWorker } from './engine/SimWorkerClient.js';
 
 let worldRef = null;
 let toastRef = null;
@@ -165,13 +167,30 @@ export function resetChips() {
   resetCoins();
 }
 
+let casinoAuthorityHandler = null;
+
+export function setCasinoAuthorityHandler(handler) {
+  casinoAuthorityHandler = typeof handler === 'function' ? handler : null;
+}
+
+export function syncExternalBalance(amount) {
+  const next = Math.max(0, Math.floor(Number(amount) || 0));
+  coins = next;
+  try {
+    localStorage.setItem('gh_player_coins', String(coins));
+    localStorage.setItem('gh_casino_chips', String(coins));
+  } catch {}
+  updateAllWalletBadges();
+  window.dispatchEvent(new CustomEvent('gh_wallet_changed', { detail: { chips: coins } }));
+}
+
 function updateAllWalletBadges() {
   document.querySelectorAll('.casino-chip-count').forEach(el => {
-    el.textContent = `${coins.toLocaleString()} Xu`;
+    el.textContent = `${coins.toLocaleString('vi-VN')} Xu`;
   });
   const shopChips = document.getElementById('shopWalletChips');
   if (shopChips) {
-    shopChips.textContent = coins.toLocaleString();
+    shopChips.textContent = coins.toLocaleString('vi-VN');
   }
 }
 
@@ -604,7 +623,7 @@ export function handleCasinoBroadcast(op, senderId = null) {
           }
         }
         const peerName = String(player || 'Bạn bè').slice(0, 32);
-        const peerBallAdded = activePlinkoInstance?.addPeerBall?.(peerName, peerBet, peerOffset, peerId);
+        const peerBallAdded = activePlinkoInstance?.addPeerBall?.(peerName, peerBet, peerOffset, peerId, op.seed);
         if (peerBallAdded === false) return;
         worldRef?.casinoObjs?.filter(o => o.userData?.type === 'plinko')
           .forEach(pk => pk.userData.dropBall?.());
@@ -2089,14 +2108,74 @@ export function openPlinko() {
   const rightWall = binStartX + binWidth * bins.length - ballRadius;
 
   const balls = [];
-  let lastLocalPlinkoDropAt = 0;
+  const ballPool = new ObjectPool(
+    () => ({
+      x: 230,
+      y: 20,
+      bet: 25,
+      isPeer: false,
+      playerId: '',
+      playerName: '',
+      color: '#facc15',
+      frames: null,
+      frameCursor: 0,
+      binIdx: 5,
+      hitDivider: false,
+      lastPegSoundStep: -10,
+      authorityResult: null,
+    }),
+    (b) => {
+      b.x = 230;
+      b.y = 20;
+      b.frames = null;
+      b.frameCursor = 0;
+      b.hitDivider = false;
+      b.lastPegSoundStep = -10;
+      b.authorityResult = null;
+    },
+    MAX_ACTIVE_PLINKO_BALLS
+  );
 
-  function drawPlinko() {
+  const escPlinko = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  let lastLocalPlinkoDropAt = 0;
+  let lastPlinkoTs = performance.now();
+
+  function spawnPooledPlinkoBall({ xOffset = 0, seed = (Math.random() * 0xffffffff) >>> 0, bet = 25, isPeer = false, playerId = '', playerName = '', color = '#facc15', authorityResult = null }) {
+    const ball = ballPool.acquire();
+    ball.x = 230 + xOffset;
+    ball.y = 20;
+    ball.bet = bet;
+    ball.isPeer = isPeer;
+    ball.playerId = playerId;
+    ball.playerName = playerName;
+    ball.color = color;
+    ball.authorityResult = authorityResult;
+    balls.push(ball);
+
+    getSimWorker()
+      .simulatePlinko({ xOffset, seed })
+      .then((sim) => {
+        ball.frames = sim.frames;
+        ball.binIdx = Number.isInteger(authorityResult?.binIdx) ? authorityResult.binIdx : sim.binIdx;
+        ball.hitDivider = authorityResult ? !!authorityResult.hitDivider : !!sim.hitDivider;
+      })
+      .catch(() => {
+        ball.frames = [230 + xOffset, 20, 230 + xOffset, binY];
+        ball.binIdx = 5;
+      });
+  }
+
+  function drawPlinko(now) {
     if (!modal.isConnected) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastPlinkoTs) / 1000));
+    lastPlinkoTs = now;
+    const stepAdvance = dt * 60;
+
     ctx.clearRect(0, 0, 460, 420);
 
     // Pegs
-    pegs.forEach(peg => {
+    for (let pi = 0; pi < pegs.length; pi++) {
+      const peg = pegs[pi];
       ctx.beginPath();
       ctx.arc(peg.x, peg.y, 4, 0, Math.PI * 2);
       ctx.fillStyle = peg.flash > 0 ? '#fef08a' : '#d97706';
@@ -2104,14 +2183,16 @@ export function openPlinko() {
       if (peg.flash > 0) {
         ctx.shadowColor = '#facc15';
         ctx.shadowBlur = 10;
-        peg.flash -= 0.05;
+        peg.flash = Math.max(0, peg.flash - 0.05 * stepAdvance);
       } else {
         ctx.shadowBlur = 0;
       }
-    });
+    }
+    ctx.shadowBlur = 0;
 
     // Reward Bins
-    bins.forEach((b, i) => {
+    for (let i = 0; i < bins.length; i++) {
+      const b = bins[i];
       const bx = binStartX + i * binWidth;
       ctx.fillStyle = b.color;
       ctx.fillRect(bx + 1, binY, binWidth - 2, 28);
@@ -2120,47 +2201,49 @@ export function openPlinko() {
       ctx.font = 'bold 11px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(`${b.mult}x`, bx + binWidth / 2, binY + 18);
-    });
+    }
     ctx.fillStyle = '#facc15';
     ctx.fillRect(binStartX, 55, 2, binY - 55);
     ctx.fillRect(binStartX + binWidth * bins.length - 2, 55, 2, binY - 55);
 
-    // Active Balls
+    // Active Balls (replaying Web Worker trajectory at fixed 60Hz normalized speed)
     for (let i = balls.length - 1; i >= 0; i--) {
       const ball = balls[i];
-      ball.vy += 0.2;
-      ball.x += ball.vx;
-      ball.y += ball.vy;
-
-      if (ball.y < binY && ball.x < leftWall) {
-        ball.x = leftWall;
-        ball.vx = Math.abs(ball.vx) * 0.65;
-      } else if (ball.y < binY && ball.x > rightWall) {
-        ball.x = rightWall;
-        ball.vx = -Math.abs(ball.vx) * 0.65;
+      if (!ball.frames) {
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, ballRadius, 0, Math.PI * 2);
+        ctx.fillStyle = ball.color || '#facc15';
+        ctx.fill();
+        continue;
       }
 
-      // Peg collisions
-      for (const peg of pegs) {
-        const dx = ball.x - peg.x;
-        const dy = ball.y - peg.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist < 10) {
-          peg.flash = 1.0;
-          playSfx('plinko_peg', 'casino');
-          ball.vx = (dx > 0 ? 1 : -1) * (0.9 + Math.random() * 1.1);
-          ball.vy = -Math.abs(ball.vy) * 0.38;
-          ball.y = peg.y - 4;
-          break;
+      const prevStep = Math.floor(ball.frameCursor);
+      ball.frameCursor += stepAdvance;
+      const maxSteps = Math.floor(ball.frames.length / 2) - 1;
+      const curStep = Math.min(maxSteps, Math.floor(ball.frameCursor));
+      const frac = Math.min(1, Math.max(0, ball.frameCursor - curStep));
+      const nextStep = Math.min(maxSteps, curStep + 1);
+
+      const x0 = ball.frames[curStep * 2];
+      const y0 = ball.frames[curStep * 2 + 1];
+      const x1 = ball.frames[nextStep * 2];
+      const y1 = ball.frames[nextStep * 2 + 1];
+      ball.x = x0 + (x1 - x0) * frac;
+      ball.y = y0 + (y1 - y0) * frac;
+
+      // Subtle peg flash & ping feedback when passing close to a peg
+      if (curStep !== prevStep && curStep - ball.lastPegSoundStep >= 6) {
+        for (let pi = 0; pi < pegs.length; pi++) {
+          const peg = pegs[pi];
+          const dx = ball.x - peg.x;
+          const dy = ball.y - peg.y;
+          if (dx * dx + dy * dy < 120) {
+            peg.flash = 1.0;
+            ball.lastPegSoundStep = curStep;
+            playSfx('plinko_peg', 'casino');
+            break;
+          }
         }
-      }
-
-      if (ball.y < binY && ball.x < leftWall) {
-        ball.x = leftWall;
-        ball.vx = Math.abs(ball.vx) * 0.65;
-      } else if (ball.y < binY && ball.x > rightWall) {
-        ball.x = rightWall;
-        ball.vx = -Math.abs(ball.vx) * 0.65;
       }
 
       // Draw Ball
@@ -2179,23 +2262,28 @@ export function openPlinko() {
         ctx.fillText(ball.playerName, ball.x, ball.y - 9);
       }
 
-      if (ball.y >= binY) {
-        const relativeX = ball.x - binStartX;
-        const binIdx = Math.floor(relativeX / binWidth);
-        const binOffset = relativeX - binIdx * binWidth;
-        if (binIdx < 0 || binIdx >= bins.length || binOffset < 1 || binOffset >= binWidth - 1) {
+      if (curStep >= maxSteps) {
+        const binIdx = Math.max(0, Math.min(bins.length - 1, ball.binIdx));
+        if (ball.hitDivider) {
           if (!ball.isPeer) {
             modal.querySelector('#plinkoResultToast').textContent = 'Bóng rơi ngoài ô thưởng — nhận 0 Xu.';
             updateCasinoTicker('🟡 Bóng Plinko rơi ngoài ô thưởng — nhận 0 Xu.');
           }
           balls.splice(i, 1);
+          ballPool.release(ball);
           continue;
         }
         const wonBin = bins[binIdx];
-        const payout = capCasinoPayout(Math.floor(ball.bet * wonBin.mult));
+        const payout = ball.authorityResult
+          ? capCasinoPayout(ball.authorityResult.payout)
+          : capCasinoPayout(Math.floor(ball.bet * wonBin.mult));
 
         if (!ball.isPeer) {
-          addCoins(payout);
+          if (ball.authorityResult && Number.isFinite(ball.authorityResult.balance)) {
+            syncExternalBalance(ball.authorityResult.balance);
+          } else {
+            addCoins(payout);
+          }
           if (wonBin.mult >= 5) {
             recordJackpotWin('plinko', payout);
           } else {
@@ -2209,13 +2297,14 @@ export function openPlinko() {
           updateCasinoTicker(`🟡 Bạn vừa thả bóng Plinko trúng ô [${wonBin.mult}x] (+${payout.toLocaleString()} Xu)!`);
         } else {
           modal.querySelector('#plinkoResultToast').innerHTML = `
-            🟡 <b>${ball.playerName}</b> thả bóng rơi vào ô <b>[${wonBin.mult}x]</b>!
+            🟡 <b>${escPlinko(ball.playerName)}</b> thả bóng rơi vào ô <b>[${wonBin.mult}x]</b>!
           `;
           updateCasinoTicker(`🟡 ${ball.playerName} thả bóng Plinko trúng [${wonBin.mult}x] (+${payout.toLocaleString()} Xu)!`);
           playSfx('plinko_win', 'casino');
         }
 
         balls.splice(i, 1);
+        ballPool.release(ball);
       }
     }
 
@@ -2225,14 +2314,12 @@ export function openPlinko() {
 
   // Multiplayer Hook for Plinko
   activePlinkoInstance = {
-    addPeerBall: (playerName, bet, xOffset, playerId = playerName) => {
+    addPeerBall: (playerName, bet, xOffset, playerId = playerName, simSeed = null) => {
       const peerBallCount = balls.filter(ball => ball.isPeer && ball.playerId === playerId).length;
       if (balls.length >= MAX_ACTIVE_PLINKO_BALLS || peerBallCount >= MAX_PLINKO_BALLS_PER_PLAYER) return false;
-      balls.push({
-        x: 230 + (xOffset || 0),
-        y: 25,
-        vx: (Math.random() - 0.5) * 0.6,
-        vy: 0.5,
+      spawnPooledPlinkoBall({
+        xOffset: Math.max(-4, Math.min(4, Number(xOffset) || 0)),
+        seed: Number.isFinite(Number(simSeed)) ? Number(simSeed) : (Math.random() * 0xffffffff) >>> 0,
         bet: [10, 25, 50, 100].includes(Number(bet)) ? Number(bet) : 25,
         isPeer: true,
         playerId,
@@ -2244,7 +2331,7 @@ export function openPlinko() {
     },
   };
 
-  modal.querySelector('#btnDropPlinko').onclick = () => {
+  modal.querySelector('#btnDropPlinko').onclick = async () => {
     const now = Date.now();
     const playerId = getCasinoPlayer().id;
     const localBallCount = balls.filter(ball => !ball.isPeer && ball.playerId === playerId).length;
@@ -2253,25 +2340,41 @@ export function openPlinko() {
       toastRef?.('⏳ Hãy chờ bóng đang rơi xong rồi thả tiếp nhé!');
       return;
     }
-    if (!spendCoins(betAmount)) {
+
+    const xOff = Math.round(((Math.random() - 0.5) * 8) * 100) / 100;
+    let simSeed = (Math.random() * 0xffffffff) >>> 0;
+    let authorityResult = null;
+
+    if (casinoAuthorityHandler) {
+      try {
+        const res = await casinoAuthorityHandler({ game: 'plinko', bet: betAmount, xOffset: xOff });
+        if (!res?.ok) {
+          toastRef?.(`⚠️ ${res?.error || 'Không thể đặt cược Plinko trên máy chủ!'}`);
+          return;
+        }
+        authorityResult = res;
+        if (Number.isFinite(res.seed)) simSeed = res.seed;
+      } catch (err) {
+        toastRef?.(`⚠️ ${err?.message || 'Lỗi xác thực cược Plinko'}`);
+        return;
+      }
+    } else if (!spendCoins(betAmount)) {
       toastRef?.('⚠️ Bạn không đủ Xu để thả bóng!');
       return;
     }
-    lastLocalPlinkoDropAt = now;
 
-    const xOff = (Math.random() - 0.5) * 8;
-    balls.push({
-      x: 230 + xOff,
-      y: 25,
-      vx: (Math.random() - 0.5) * 0.6,
-      vy: 0.5,
+    lastLocalPlinkoDropAt = now;
+    spawnPooledPlinkoBall({
+      xOffset: xOff,
+      seed: simSeed,
       bet: betAmount,
       isPeer: false,
       playerId,
+      color: '#facc15',
+      authorityResult,
     });
 
-    // Trigger 3D world plinko ball and broadcast
-    broadcastCasinoPlay('plinko', 'drop', { subAction: 'drop', bet: betAmount, xOffset: xOff });
+    broadcastCasinoPlay('plinko', 'drop', { subAction: 'drop', bet: betAmount, xOffset: xOff, seed: simSeed });
     worldRef?.casinoObjs?.filter(o => o.userData?.type === 'plinko')
       .forEach(pk => pk.userData.dropBall?.());
 

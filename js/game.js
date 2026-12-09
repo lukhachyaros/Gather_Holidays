@@ -66,7 +66,49 @@ import {
   equipShopItem,
   unequipShopItem,
 } from './casino.js?v=2026111217';
-import { loadAvatarCustomization, openAvatarStudioModal } from './avatar_customizer.js';
+import {
+  loadAvatarCustomization,
+  openAvatarStudioModal,
+  registerSharedStudioRenderer,
+} from './avatar_customizer.js';
+import { EngineLoop } from './engine/EngineLoop.js';
+import { InputManager } from './engine/InputManager.js';
+import { HUDManager } from './engine/HUDManager.js';
+import { NetworkSync } from './engine/NetworkSync.js';
+import { StudioStage } from './engine/StudioStage.js';
+import { createTitlesController } from './engine/TitlesSystem.js';
+import {
+  ADMIN_SECRET_KEY,
+  ADMIN_COMMAND_CATALOG,
+  isAdminVerified,
+  verifyAdminPassword as verifyAdminPasswordCore,
+} from './engine/AdminCatalog.js';
+import {
+  bindAdminFXContext,
+  activeTruongGiangSlimes,
+  showTruongGiangImpact,
+  spawnMobAttack,
+  spawnCloneHorde,
+  spawnGuillotineStrike,
+  removeTruongGiangSlime,
+  spawnTruongGiangSlime,
+  spawnLaserStrike,
+  spawnBlackHole,
+  spawnConfettiShower,
+  spawnTornado,
+} from './engine/AdminFX.js';
+
+export {
+  ADMIN_SECRET_KEY,
+  ADMIN_COMMAND_CATALOG,
+  isAdminVerified,
+  removeTruongGiangSlime,
+  spawnTruongGiangSlime,
+};
+
+export function verifyAdminPassword(pass) {
+  return verifyAdminPasswordCore(pass, () => updateAdminUIStatus());
+}
 
 // ---------- HTML escape helper (used everywhere user-generated text → innerHTML) ----------
 const escHtml = t =>
@@ -76,6 +118,9 @@ let myAvatarCustom = loadAvatarCustomization();
 let rtc = null;
 let minigames = null;
 let seasonalActivities = null;
+let studioStage = null;
+const hudManager = new HUDManager();
+const networkSync = new NetworkSync();
 const voiceFallbackPeers = new Set();
 let rtcSignalSequence = 0;
 
@@ -548,6 +593,8 @@ try {
   world.setGraphicsQuality(initialGraphicsProfile);
   updateGraphicsQualityHint();
   minigames = new MinigameManager(scene, camera, () => me, () => peers, emitOp, toast, floaters);
+  studioStage = new StudioStage(renderer);
+  registerSharedStudioRenderer(studioStage.createBridge());
   webglReady = true;
 
   gameCanvas?.addEventListener('webglcontextlost', (e) => {
@@ -567,6 +614,18 @@ try {
   showWebglFallback('Trình duyệt không thể khởi tạo ngữ cảnh WebGL 3D. Hãy bật Tăng tốc phần cứng (Hardware Acceleration) trong cài đặt trình duyệt rồi tải lại trang.');
   toast('⚠️ Trình duyệt đang hạn chế đồ họa 3D (WebGL)');
 }
+
+bindAdminFXContext({
+  getScene: () => scene,
+  getCamera: () => camera,
+  getMe: () => me,
+  getPeers: () => peers,
+  getNet: () => net,
+  getAdminGodMode: () => adminGodMode,
+  toast,
+  isAdminTarget,
+  findPeerByName,
+});
 
 seasonalActivities = new SeasonalActivities({
   getState: () => state,
@@ -717,129 +776,22 @@ function retryMapLoading() {
 
 $('btnRetryMapLoad')?.addEventListener('click', retryMapLoading);
 
+const inputManager = new InputManager({
+  onLookDelta: (dx, dy) => {
+    const sens = 0.0045 * mouseSens;
+    yaw -= dx * sens;
+    pitch = clamp(pitch - dy * sens, mode === 'fps' ? -1.45 : -1.2, mode === 'fps' ? 1.45 : 0.8);
+  },
+  onJump: () => doPlayerJump(),
+  onInteract: () => triggerInteract(activeTarget),
+  onAction: () => triggerMinigameSafe(),
+  onEmote: () => toggleEmoteMenu(),
+});
+inputManager.keys = keys; // Share live key Set seamlessly
+
 function initMobileControls() {
-  const isMobile =
-    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
-    window.matchMedia('(pointer: coarse)').matches;
-  const container = $('mobileControls');
-  if (!container) return;
-
-  container.classList.toggle('hidden', !isMobile);
-
-  const joystickZone = $('joystickZone');
-  const joystickBase = $('joystickBase');
-  const joystickThumb = $('joystickThumb');
-  let touchId = null;
-  let baseRect = null;
-  const maxRadius = 38;
-
-  if (joystickZone && joystickBase && joystickThumb) {
-    const handleTouchStart = (e) => {
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        const touch = e.changedTouches[i];
-        if (touchId === null) {
-          touchId = touch.identifier;
-          baseRect = joystickBase.getBoundingClientRect();
-          updateJoystick(touch.clientX, touch.clientY);
-          break;
-        }
-      }
-    };
-
-    const handleTouchMove = (e) => {
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        const touch = e.changedTouches[i];
-        if (touch.identifier === touchId) {
-          updateJoystick(touch.clientX, touch.clientY);
-          break;
-        }
-      }
-    };
-
-    const handleTouchEnd = (e) => {
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        const touch = e.changedTouches[i];
-        if (touch.identifier === touchId) {
-          touchId = null;
-          mobileMoveVector.x = 0;
-          mobileMoveVector.y = 0;
-          joystickThumb.style.transform = 'translate(-50%, -50%)';
-          break;
-        }
-      }
-    };
-
-    const updateJoystick = (clientX, clientY) => {
-      if (!baseRect) baseRect = joystickBase.getBoundingClientRect();
-      const centerX = baseRect.left + baseRect.width / 2;
-      const centerY = baseRect.top + baseRect.height / 2;
-      let dx = clientX - centerX;
-      let dy = clientY - centerY;
-      const dist = Math.hypot(dx, dy);
-
-      if (dist > maxRadius) {
-        dx = (dx / dist) * maxRadius;
-        dy = (dy / dist) * maxRadius;
-      }
-
-      joystickThumb.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-      mobileMoveVector.x = dx / maxRadius;
-      mobileMoveVector.y = -dy / maxRadius;
-    };
-
-    joystickZone.addEventListener('touchstart', handleTouchStart, { passive: false });
-    window.addEventListener('touchmove', handleTouchMove, { passive: false });
-    window.addEventListener('touchend', handleTouchEnd, { passive: false });
-    window.addEventListener('touchcancel', handleTouchEnd, { passive: false });
-  }
-
-  const btnJump = $('btnMobileJump');
-  if (btnJump) {
-    btnJump.addEventListener('touchstart', (e) => {
-      e.preventDefault();
-      doPlayerJump();
-    });
-    btnJump.addEventListener('click', (e) => {
-      e.preventDefault();
-      doPlayerJump();
-    });
-  }
-
-  const btnInteract = $('btnMobileInteract');
-  if (btnInteract) {
-    btnInteract.addEventListener('touchstart', (e) => {
-      e.preventDefault();
-      triggerInteract(activeTarget);
-    });
-    btnInteract.addEventListener('click', (e) => {
-      e.preventDefault();
-      triggerInteract(activeTarget);
-    });
-  }
-
-  const btnAction = $('btnMobileAction');
-  if (btnAction) {
-    btnAction.addEventListener('touchstart', (e) => {
-      e.preventDefault();
-      minigames?.triggerAction();
-    });
-    btnAction.addEventListener('click', (e) => {
-      e.preventDefault();
-      minigames?.triggerAction();
-    });
-  }
-
-  const btnEmote = $('btnMobileEmote');
-  if (btnEmote) {
-    btnEmote.addEventListener('touchstart', (e) => {
-      e.preventDefault();
-      toggleEmoteMenu();
-    });
-    btnEmote.addEventListener('click', (e) => {
-      e.preventDefault();
-      toggleEmoteMenu();
-    });
-  }
+  inputManager.bindDualStickControls();
+  inputManager.syncMobileVisibility(false);
 }
 function resize() {
   if (!renderer || !camera) return;
@@ -1302,10 +1254,10 @@ $('btnJoin').onclick = () => {
 
 function leaveCurrentRoom() {
   loopRunning = false;
-  if (rafId) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
-  }
+  networkSync.reset();
+  inputManager.syncMobileVisibility(false);
+  hudManager.clearRadar();
+  hudManager.updateDiegeticPrompt({ visible: false });
   if (!net) return;
   const oldRoom = roomName;
   const wasAlone = peers.size === 0;
@@ -1549,14 +1501,14 @@ async function start() {
   updateAdminUIStatus();
   broadcastMyRoomToLobby();
 
-  if (!loopRunning) {
-    loopRunning = true;
-    if (rafId) cancelAnimationFrame(rafId);
-    rafId = requestAnimationFrame(loop);
-  }
+  inputManager.syncMobileVisibility(true);
+  networkSync.reset();
+  loopRunning = true;
+  engineLoop.start();
 }
 
 const pubInfo = () => ({
+  proto: 2,
   name: me.name,
   title: me.title || '',
   hue: me.hue,
@@ -5225,54 +5177,218 @@ const free = (x, y, currentH = 0) => {
   return true;
 };
 
-let last = performance.now(),
-  lastSend = 0,
-  sent = {},
-  rafId = null;
-
 let lastInteractCheck = 0,
   lastSeatLabelCheck = 0,
   lastWorldSync = 0,
   lastRtcCheck = 0,
   lastCampfireCheck = 0,
-  cooldownBadgeEl = null;
+  cooldownBadgeEl = null,
+  lobbyFlyAngle = 0;
 
-function loop(now) {
-  if (isKicked || !me?.started || !state) {
-    loopRunning = false;
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
+let prevMeX = 0,
+  prevMeY = 0,
+  prevMeH = 0,
+  currentMyLean = 0,
+  currentMyPose = null;
+
+hudManager.bindDiegeticClick(() => triggerInteract(activeTarget));
+
+function fixedPhysicsStep(dt, now) {
+  if (isKicked || !me?.started || !state || world?.isLoadingMap) return;
+
+  prevMeX = me.x;
+  prevMeY = me.y;
+  prevMeH = me.h || 0;
+
+  let moving = false;
+  let running = false;
+  let floorH = getStandHeight(me.x, me.y);
+
+  if (isFrozen) {
+    me.loco = 'idle';
+  } else if (isJailed && jailedPos) {
+    me.x = jailedPos.x;
+    me.y = jailedPos.y;
+    me.loco = 'idle';
+  } else {
+    const move = inputManager.getMoveInput();
+    const fwd = move.forward;
+    const str = move.strafe;
+    running = move.sprinting;
+
+    let dx = -Math.sin(yaw) * fwd + Math.cos(yaw) * str;
+    let dz = -Math.cos(yaw) * fwd - Math.sin(yaw) * str;
+    moving = Math.hypot(dx, dz) > 0.001;
+
+    if (moving && me.seatSlot) {
+      leaveSeat();
     }
-    return;
-  }
-  if (world?.isLoadingMap) {
-    last = now;
-    rafId = requestAnimationFrame(loop);
-    return;
-  }
-  if (document.hidden) {
-    last = now;
-    rafId = requestAnimationFrame(loop);
-    return;
+
+    if (moving && !me.seatSlot) {
+      const l = Math.hypot(dx, dz);
+      const sp = (running ? RUN : WALK) * dt * (adminSpeedMultiplier || 1.0);
+      dx = (dx / l) * sp;
+      dz = (dz / l) * sp;
+      if (adminNoclip || free(me.x + dx, me.y, me.h)) me.x += dx;
+      if (adminNoclip || free(me.x, me.y + dz, me.h)) me.y += dz;
+      me.x = Math.max(0.15, Math.min(state.map.w - 1.15, me.x));
+      me.y = Math.max(0.15, Math.min(state.map.h - 1.15, me.y));
+    }
+
+    if (adminFlying) {
+      me.vy = 0;
+      if (keys.has(' ') || keys.has('Space')) me.h += 8 * dt;
+      else if (keys.has('shift') || keys.has('ShiftLeft') || keys.has('ShiftRight')) me.h = Math.max(0, me.h - 8 * dt);
+    }
+
+    if (!adminNoclip && !me.seatSlot && world?.features?.colliders) {
+      for (const c of world.features.colliders) {
+        const colH = c.r > 0.6 ? 1.05 : 0.85;
+        if (me.h >= colH - 0.15) continue;
+        const d = Math.hypot(me.x - c.x, me.y - c.y);
+        const minD = c.r * 0.75 + RADIUS;
+        if (d < minD && d > 0.0001) {
+          const overlap = minD - d;
+          const pushFactor = Math.min(overlap, dt * 8);
+          const px = ((me.x - c.x) / d) * pushFactor;
+          const py = ((me.y - c.y) / d) * pushFactor;
+          if (!isSolid(tileAt(Math.floor(me.x + px + 0.5), Math.floor(me.y + py + 0.5)))) {
+            me.x += px;
+            me.y += py;
+          }
+        }
+      }
+    }
+
+    if (now < adminSpinUntil) {
+      me.r += dt * 35;
+    } else if (mode === 'fps') me.r = yaw + Math.PI;
+    else if (moving && !me.seatSlot) me.r = lerpAngle(me.r, Math.atan2(dx, dz), Math.min(1, dt * 14));
+
+    if (!adminFlying) {
+      floorH = getStandHeight(me.x, me.y);
+      if (floorH === Infinity) {
+        me.x = Math.max(1, Math.min(state.map.w - 2, me.x));
+        me.y = Math.max(1, Math.min(state.map.h - 2, me.y));
+        me.h = 0;
+        me.vy = 0;
+        floorH = 0;
+      } else if (me.h > floorH || me.vy > 0) {
+        me.vy -= (currentGravity || GRAVITY) * dt;
+        me.h += me.vy * dt;
+        if (me.h <= floorH) {
+          me.h = floorH;
+          me.vy = 0;
+        }
+      } else if (me.h < floorH) {
+        me.h = floorH;
+        me.vy = 0;
+      }
+    }
   }
 
+  currentMyLean = 0;
+  currentMyPose = null;
+  if (me.seatSlot) {
+    currentMyPose = me.seatSlot.pose || null;
+    const partner = findCouplePartner();
+    if (partner) {
+      currentMyLean = me.seatSlot.lean || 0;
+      if (now - lastCoupleHeart > 2200) {
+        lastCoupleHeart = now;
+        floaters.push({ e: '💕', who: net?.selfId || 'me', t: Date.now() });
+      }
+    }
+    me.loco = partner ? 'couple_sit' : 'sit';
+  } else {
+    const isAirborne = me.h > floorH + 0.08 || me.vy > 0.5;
+    me.loco = isAirborne ? 'jump' : moving ? (running ? 'run' : 'walk') : 'idle';
+  }
+}
+
+function getInteractWorldPosition(target) {
+  if (!target) return null;
+  if (target.kind === 'seat' && target.seat) {
+    return { x: target.seat.x * TILE, y: 1.5, z: target.seat.y * TILE };
+  }
+  if (target.kind === 'hotspot' && target.hotspot) {
+    return { x: target.hotspot.x * TILE, y: 2.1, z: target.hotspot.y * TILE };
+  }
+  if (target.kind === 'coop_peer' && target.peer) {
+    return { x: target.peer.x * TILE, y: (target.peer.h || 0) + 1.9, z: target.peer.y * TILE };
+  }
+  return null;
+}
+
+function buildRadarTargets() {
+  const targets = [];
+  if (!me || !state) return targets;
+  // 1. Halloween Vampire Boss off-screen directional indicator
+  if (state.theme === 'halloween' && world?.vampireNPC) {
+    const vp = world.vampireNPC.position;
+    targets.push({
+      id: 'vampire_boss',
+      type: 'vampire',
+      icon: '🧛',
+      label: minigames?.vampireHunt ? 'SĂN ĐUỔI!' : 'Vampire',
+      urgent: !!minigames?.vampireHunt,
+      worldPos: vp,
+    });
+  }
+  // 2. Active Golden Dragon off-screen indicator on Tet
+  if (state.theme === 'tet' && minigames?.dragon?.group && !minigames.isRiding()) {
+    targets.push({
+      id: 'golden_dragon',
+      type: 'dragon',
+      icon: '🐉',
+      label: 'Kim Long',
+      worldPos: minigames.dragon.group.position,
+    });
+  }
+  // 3. Speaking Voice Chat peers off-screen
+  for (const [id, p] of peers) {
+    if (p.av?.speakingBadge?.visible) {
+      targets.push({
+        id: 'voice_' + id,
+        type: 'voice',
+        icon: '🎙️',
+        label: p.name,
+        worldPos: { x: p.x * TILE, y: (p.h || 0) + 1.6, z: p.y * TILE },
+      });
+    }
+  }
+  return targets;
+}
+
+function renderFrame(dt, alpha, now, shakeOffset) {
+  if (document.hidden) return;
   try {
-    const dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-
-    // 1. Update FPS & Live Stats
-    frameCount++;
-    if (now - fpsLastTime >= 500) {
-      currentFps = Math.round((frameCount * 1000) / (now - fpsLastTime));
-      const fpsEl = $('statFps');
-      if (fpsEl) fpsEl.textContent = `⚡ ${currentFps} FPS`;
-      updateAdaptiveGraphics(currentFps);
-      frameCount = 0;
-      fpsLastTime = now;
+    // Before joining a room (Lobby / Studio mode): still render single-context Studio + Live 3D Flythrough
+    if (isKicked || !me?.started || !state) {
+      if (studioStage?.active) {
+        studioStage.render(Math.max(0.008, dt));
+      }
+      if (webglReady && renderer && scene && camera && world && !world.isLoadingMap) {
+        lobbyFlyAngle += dt * 0.14;
+        const cx = 14.5 * TILE;
+        const cz = 11.5 * TILE;
+        camera.position.set(cx + Math.cos(lobbyFlyAngle) * 19, 10.5 + Math.sin(lobbyFlyAngle * 1.6) * 2.0, cz + Math.sin(lobbyFlyAngle) * 17);
+        camera.lookAt(cx, 2.2, cz - 2.0);
+        world.update(dt, { x: cx, z: cz }, camera);
+        if (world.bgColor) renderer.setClearColor(world.bgColor, 1);
+        renderer.render(scene, camera);
+      }
+      hudManager.updateDiegeticPrompt({ visible: false });
+      hudManager.clearRadar();
+      return;
     }
 
-    // 2. Update Cooldown Badge on HUD
+    if (world?.isLoadingMap) {
+      if (studioStage?.active) studioStage.render(Math.max(0.008, dt));
+      return;
+    }
+
+    // Cooldown Badge on HUD
     if (now < cooldownUntil) {
       if (!cooldownBadgeEl) cooldownBadgeEl = $('cooldownBadge');
       if (cooldownBadgeEl) {
@@ -5283,124 +5399,7 @@ function loop(now) {
       cooldownBadgeEl.classList.add('hidden');
     }
 
-    // 3. Player Locomotion & Sitting State
-    let moving = false;
-    let running = false;
-    let floorH = getStandHeight(me.x, me.y);
-
-    if (isFrozen) {
-      me.loco = 'idle';
-    } else if (isJailed && jailedPos) {
-      me.x = jailedPos.x;
-      me.y = jailedPos.y;
-      me.loco = 'idle';
-    } else {
-      const k = keys;
-      const isUp = k.has('w') || k.has('KeyW') || k.has('ư') || k.has('arrowup') || k.has('ArrowUp');
-      const isDown = k.has('s') || k.has('KeyS') || k.has('arrowdown') || k.has('ArrowDown');
-      const isLeft = k.has('a') || k.has('KeyA') || k.has('arrowleft') || k.has('ArrowLeft');
-      const isRight = k.has('d') || k.has('KeyD') || k.has('arrowright') || k.has('ArrowRight');
-      let fwd = (isUp ? 1 : 0) - (isDown ? 1 : 0);
-      let str = (isRight ? 1 : 0) - (isLeft ? 1 : 0);
-      if (Math.abs(mobileMoveVector.y) > 0.05 || Math.abs(mobileMoveVector.x) > 0.05) {
-        fwd += mobileMoveVector.y;
-        str += mobileMoveVector.x;
-      }
-      running = k.has('shift') || k.has('ShiftLeft') || k.has('ShiftRight') || Math.hypot(mobileMoveVector.x, mobileMoveVector.y) > 0.85;
-      let dx = -Math.sin(yaw) * fwd + Math.cos(yaw) * str,
-        dz = -Math.cos(yaw) * fwd - Math.sin(yaw) * str;
-      moving = !!(dx || dz);
-
-      if (moving && me.seatSlot) {
-        leaveSeat();
-      }
-
-      if (moving && !me.seatSlot) {
-        const l = Math.hypot(dx, dz),
-          sp = (running ? RUN : WALK) * dt * (adminSpeedMultiplier || 1.0);
-        dx = (dx / l) * sp;
-        dz = (dz / l) * sp;
-        if (adminNoclip || free(me.x + dx, me.y, me.h)) me.x += dx;
-        if (adminNoclip || free(me.x, me.y + dz, me.h)) me.y += dz;
-        // Hard coordinate clamp against any glitching out of map
-        me.x = Math.max(0.15, Math.min(state.map.w - 1.15, me.x));
-        me.y = Math.max(0.15, Math.min(state.map.h - 1.15, me.y));
-      }
-
-      if (adminFlying) {
-        me.vy = 0;
-        if (k.has(' ') || k.has('Space')) me.h += 8 * dt;
-        else if (k.has('shift') || k.has('ShiftLeft') || k.has('ShiftRight')) me.h = Math.max(0, me.h - 8 * dt);
-      }
-
-      // Auto-resolve any slight penetration with colliders so player never gets stuck against item tables or obstacles
-      if (!adminNoclip && !me.seatSlot && world?.features?.colliders) {
-        for (const c of world.features.colliders) {
-          const colH = c.r > 0.6 ? 1.05 : 0.85;
-          if (me.h >= colH - 0.15) continue; // Standing on top of object!
-          const d = Math.hypot(me.x - c.x, me.y - c.y);
-          const minD = c.r * 0.75 + RADIUS;
-          if (d < minD && d > 0.0001) {
-            const overlap = minD - d;
-            const pushFactor = Math.min(overlap, dt * 8);
-            const px = ((me.x - c.x) / d) * pushFactor;
-            const py = ((me.y - c.y) / d) * pushFactor;
-            if (!isSolid(tileAt(Math.floor(me.x + px + 0.5), Math.floor(me.y + py + 0.5)))) {
-              me.x += px;
-              me.y += py;
-            }
-          }
-        }
-      }
-
-      if (now < adminSpinUntil) {
-        me.r += dt * 35;
-      } else if (mode === 'fps') me.r = yaw + Math.PI;
-      else if (moving && !me.seatSlot) me.r = lerpAngle(me.r, Math.atan2(dx, dz), Math.min(1, dt * 14));
-
-      // Parkour & Vertical physics with stand-on-obstacle landing
-      if (!adminFlying) {
-        floorH = getStandHeight(me.x, me.y);
-        if (floorH === Infinity) {
-          me.x = Math.max(1, Math.min(state.map.w - 2, me.x));
-          me.y = Math.max(1, Math.min(state.map.h - 2, me.y));
-          me.h = 0;
-          me.vy = 0;
-          floorH = 0;
-        } else if (me.h > floorH || me.vy > 0) {
-          me.vy -= (currentGravity || GRAVITY) * dt;
-          me.h += me.vy * dt;
-          if (me.h <= floorH) {
-            me.h = floorH;
-            me.vy = 0;
-          }
-        } else if (me.h < floorH) {
-          me.h = floorH;
-          me.vy = 0;
-        }
-      }
-    }
-
-    // Check Couple Sofa Pairing & Campfire Proximity
-    let myLean = 0;
-    let myPose = null;
-    if (me.seatSlot) {
-      myPose = me.seatSlot.pose || null;
-      const partner = findCouplePartner();
-      if (partner) {
-        myLean = me.seatSlot.lean || 0;
-        if (now - lastCoupleHeart > 2200) {
-          lastCoupleHeart = now;
-          floaters.push({ e: '💕', who: net?.selfId || 'me', t: Date.now() });
-        }
-      }
-      me.loco = partner ? 'couple_sit' : 'sit';
-    } else {
-      const isAirborne = me.h > floorH + 0.08 || me.vy > 0.5;
-      me.loco = isAirborne ? 'jump' : moving ? (running ? 'run' : 'walk') : 'idle';
-    }
-
-    // Show/hide campfire action bar when sitting on campfire log or standing near campfire (throttled ~5Hz)
+    // Campfire bar proximity check (~5Hz)
     if (now - lastCampfireCheck > 200) {
       lastCampfireCheck = now;
       const nearCampfire =
@@ -5410,21 +5409,23 @@ function loop(now) {
       $('campfireBar')?.classList.toggle('hidden', !nearCampfire);
     }
 
-    // Update my 3D Avatar
+    // Interpolated local Avatar visual transform
+    const renderX = prevMeX ? prevMeX + (me.x - prevMeX) * alpha : me.x;
+    const renderY = prevMeY ? prevMeY + (me.y - prevMeY) * alpha : me.y;
+    const renderH = prevMeH + ((me.h || 0) - prevMeH) * alpha;
     const av = me.av;
     if (av?.root) {
       if (minigames?.isRiding() && minigames.dragon?.mountPoint) {
-        // Position and rotation are handled by dragon mount update
         av.setLocomotion('sit');
       } else {
-        av.root.position.set(me.x * TILE, me.h, me.y * TILE);
+        av.root.position.set(renderX * TILE, renderH, renderY * TILE);
         av.root.rotation.y = me.r;
-        av.setLocomotion(me.loco, { lean: myLean, pose: myPose });
+        av.setLocomotion(me.loco, { lean: currentMyLean, pose: currentMyPose });
       }
       av.update(dt);
     }
 
-    // 4. Contextual [E] Prompt Update (throttled ~11Hz for high FPS)
+    // Contextual Diegetic [E] Prompt (~11Hz target selection, smooth per-frame projection)
     if (now - lastInteractCheck > 88) {
       lastInteractCheck = now;
       activeTarget = findNearestInteractable();
@@ -5438,8 +5439,14 @@ function loop(now) {
         }
       }
     }
+    hudManager.updateDiegeticPrompt({
+      visible: !!activeTarget && !hasVisibleOverlay() && !minigames?.isRiding(),
+      label: activeTarget?.prompt?.replace(/^\[E\]\s*/i, '') || '',
+      worldPos: getInteractWorldPosition(activeTarget),
+      camera,
+    });
 
-    // 6. Network Position Sync
+    // Interest-Zone Network Position Sync
     const cur = {
       x: Math.round(me.x * 1000) / 1000,
       y: Math.round(me.y * 1000) / 1000,
@@ -5447,40 +5454,22 @@ function loop(now) {
       a: me.loco,
       h: Math.round((me.h || 0) * 1000) / 1000,
       seatId: me.seatSlot?.id || null,
-      lean: myLean,
-      pose: myPose,
+      lean: currentMyLean,
+      pose: currentMyPose,
     };
-    if (
-      net &&
-      now - lastSend > 85 &&
-      (cur.a !== sent.a ||
-        cur.seatId !== sent.seatId ||
-        cur.lean !== sent.lean ||
-        cur.pose !== sent.pose ||
-        Math.abs(cur.x - sent.x) > 0.005 ||
-        Math.abs(cur.y - sent.y) > 0.005 ||
-        Math.abs(cur.r - sent.r) > 0.05 ||
-        cur.h !== sent.h)
-    ) {
-      net.send('pos', cur);
-      sent = cur;
-      lastSend = now;
+    if (net) {
+      const peerInfo = networkSync.analyzePeers(me, peers);
+      if (networkSync.shouldSendPosition(cur, now, { ...peerInfo, theme: state.theme })) {
+        if (typeof net.sendPos === 'function') {
+          net.sendPos(cur, { legacyFallback: peerInfo.hasLegacyPeer });
+        } else {
+          net.send('pos', cur);
+        }
+      }
     }
 
-    // 7. Update Peers
-    peers.forEach(p => {
-      const a = Math.min(1, dt * 10);
-      p.x += (p.tx - p.x) * a;
-      p.y += (p.ty - p.y) * a;
-      p.h += ((p.th || 0) - p.h) * a;
-      p.r = lerpAngle(p.r, p.tr ?? p.r, a);
-      if (p.av) {
-        p.av.root.position.set(p.x * TILE, p.h, p.y * TILE);
-        p.av.root.rotation.y = p.r;
-        p.av.setLocomotion(p.a, { lean: p.lean || 0, pose: p.pose || null });
-        p.av.update(dt);
-      }
-    });
+    // Distance-tiered Peer Interpolation & Animation Updates
+    networkSync.updatePeers(peers, me, dt, camera, { lerpAngleFn: lerpAngle, TILE });
 
     updateFloaters();
     if (rtc && me && now - lastRtcCheck > 120) {
@@ -5493,13 +5482,19 @@ function loop(now) {
     }
     world?.update(dt, { x: me.x * TILE, z: me.y * TILE }, camera);
     minigames?.update(dt, yaw);
-    updateCamera(dt);
+    updateCamera(dt, shakeOffset);
+
+    // Single-context Avatar Studio scissor pass BEFORE world pass (zero 2nd WebGL context)
+    if (studioStage?.active) {
+      studioStage.render(Math.max(0.008, dt));
+    }
+
     if (world?.bgColor && renderer) renderer.setClearColor(world.bgColor, 1);
     if (renderer && scene && camera) renderer.render(scene, camera);
 
-    // Update HTML speech bubbles on top of TV screen & 3D world
+    // Edge-of-screen directional radar & speech bubbles
+    hudManager.updateEdgeRadar(hasVisibleOverlay() ? [] : buildRadarTargets(), camera);
     me.av?.updateBubble(camera);
-    peers.forEach(p => p.av?.updateBubble(camera));
     if (now - lastSeatLabelCheck > 220) {
       lastSeatLabelCheck = now;
       updateSeatLabels();
@@ -5507,9 +5502,26 @@ function loop(now) {
   } catch (err) {
     console.error('Lỗi game loop:', err);
   }
+}
 
-  // Schedule next frame exactly once
-  rafId = requestAnimationFrame(loop);
+const engineLoop = new EngineLoop({
+  fixedStep: 1 / 60,
+  maxDelta: 0.05,
+  maxSubSteps: 4,
+  onFixedUpdate: fixedPhysicsStep,
+  onRender: renderFrame,
+  onFpsSample: (fps) => {
+    currentFps = fps;
+    const fpsEl = $('statFps');
+    if (fpsEl) fpsEl.textContent = `⚡ ${currentFps} FPS`;
+    updateAdaptiveGraphics(currentFps);
+  },
+});
+window.__gh_engineLoop = engineLoop;
+engineLoop.start();
+
+function loop() {
+  engineLoop.start();
 }
 
 function updateFloaters() {
@@ -5596,7 +5608,7 @@ function updateScreen3D() {
   }
 }
 
-function updateCamera(dt = 0.016) {
+function updateCamera(dt = 0.016, shakeOffset = null) {
   // Override camera when riding dragon - smooth third-person view following camera yaw
   if (minigames?.isRiding() && minigames.dragon?.group) {
     const dg = minigames.dragon.group;
@@ -5607,6 +5619,11 @@ function updateCamera(dt = 0.016) {
     const camZ = dPos.z + Math.cos(yaw) * behindDist;
     const camY = dPos.y + aboveOffset;
     camera.position.lerp(new THREE.Vector3(camX, camY, camZ), Math.min(1, dt * 10));
+    if (shakeOffset) {
+      camera.position.x += shakeOffset.x;
+      camera.position.y += shakeOffset.y;
+      camera.position.z += shakeOffset.z;
+    }
     camera.lookAt(dPos.x, dPos.y + 1.2, dPos.z);
     if (me?.av) me.av.root.visible = true;
     updateScreen3D();
@@ -5664,6 +5681,11 @@ function updateCamera(dt = 0.016) {
     camera.position.lerpVectors(_head, _want, Math.max(t, 0.08));
     camera.position.y = Math.max(camera.position.y, 0.35);
     camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  }
+  if (shakeOffset && (shakeOffset.x || shakeOffset.y || shakeOffset.z)) {
+    camera.position.x += shakeOffset.x;
+    camera.position.y += shakeOffset.y;
+    camera.position.z += shakeOffset.z;
   }
   updateScreen3D();
 }
@@ -5920,182 +5942,26 @@ $('inSecretCode').onkeydown = e => {
 };
 
 // ============================================================================
-// TITLES COLLECTION SYSTEM
+// TITLES COLLECTION SYSTEM (delegated to js/engine/TitlesSystem.js)
 // ============================================================================
-const RAW_NAMETAGS = [
-  "Báo thủ", "Lọ Vương", "Lụy em", "Cờ đỏ", "Cờ xanh", "Cờ lê", "Main Character",
-  "Nigger", "Gaslighter", "Trường Giang", "Nô lệ deadline", "Thần đèn", "Em bé",
-  "Faker", "Boy 2 mái", "Sơn Tung MTP", "Hieuthuhai", "J97", "Donald Trump",
-  "Charlie Kirk", "Son", "Hustlang Robber", "Drake", "Kendrick Lamar", "Ri Đỗ",
-  "Mười Gió", "Spider Man", "Ben 10", "SpongeBob", "NGƯỜI ĐẸP TRAI", "GAY",
-  "VF3", "Phạm Nhật Vượng", "SVBK", "Rick Astley", "Phùng Thanh Độ", "Tú Sena",
-  "Sweetie Fox", "The Rock", "John Cena", "Yasuo", "Allain", "Boy Cô Đơn",
-  "Elon Musk", "67", "Tộc", "Ngoo lớmmm!!!"
-];
-
-const TITLE_LIST = [
-  {
-    id: 'none',
-    name: 'Ẩn danh hiệu',
-    desc: 'Không hiển thị huy hiệu danh hiệu trên tên',
-    color: '#94a3b8',
-    condition: () => true,
-  },
-  {
-    id: 'admin',
-    name: '👑 ADMIN',
-    desc: 'Đặc quyền Tối cao dành riêng cho Quản Trị Viên đã xác thực hệ thống',
-    color: '#ef4444',
-    condition: () => isAdminVerified(),
-    lockMsg: 'Cần xác thực quyền Quản Trị Viên (Bấm phím [;] để kích hoạt)!',
-  },
-  {
-    id: 'vuadoden',
-    name: '👑 Vua Đỏ Đen',
-    desc: 'Đạt danh hiệu huyền thoại khi trúng Jackpot ở cả 5 trò chơi tại Casino!',
-    color: '#facc15',
-    condition: () => {
-      try {
-        const history = JSON.parse(localStorage.getItem('gh_jackpot_wins') || '[]');
-        return ['roulette', 'duck_derby', 'blackjack', 'slot_machine', 'plinko'].every(k => history.includes(k));
-      } catch { return false; }
-    },
-    lockMsg: 'Cần trúng Jackpot ở cả 5 trò Casino!',
-  },
-  {
-    id: 'trieu_phu',
-    name: '💎 Dân Chơi Triệu Phú',
-    desc: 'Sở hữu từ 3,000 xu chips casino trở lên trong tài khoản!',
-    color: '#38bdf8',
-    condition: () => getChips() >= 3000,
-    lockMsg: 'Cần tích lũy từ 3,000 xu chips casino!',
-  },
-  ...RAW_NAMETAGS.map((tag, idx) => {
-    const isGay = tag.trim() === 'GAY';
-    const tagColors = [
-      '#f43f5e', '#ec4899', '#d946ef', '#a855f7', '#8b5cf6',
-      '#6366f1', '#3b82f6', '#0ea5e9', '#06b6d4', '#14b8a6',
-      '#10b981', '#22c55e', '#84cc16', '#eab308', '#f59e0b', '#f97316'
-    ];
-    return {
-      id: 'tag_' + idx,
-      name: tag,
-      desc: isGay ? '🌈 Danh hiệu cầu vồng Rainbow RGB 24/7 độc quyền lộng lẫy!' : `Danh hiệu cá tính: [${tag}]`,
-      color: isGay ? 'rainbow' : tagColors[idx % tagColors.length],
-      isGay,
-      condition: () => true,
-    };
-  })
-];
-
-let currentTitleSearchTerm = '';
-
-function openTitlesDialog() {
-  const searchInput = $('searchTitles');
-  if (searchInput) {
-    searchInput.value = '';
-    currentTitleSearchTerm = '';
-    searchInput.oninput = (e) => {
-      currentTitleSearchTerm = (e.target.value || '').trim().toLowerCase();
-      renderTitlesGrid();
-    };
-  }
-  renderTitlesGrid();
-  openDialog('dlgTitles');
-}
-
-function renderTitlesGrid() {
-  const container = $('titlesGrid');
-  if (!container) return;
-  container.innerHTML = '';
-  const currentTitle = me?.title || localStorage.getItem('gh_selected_title') || '';
-
-  const filteredTitles = TITLE_LIST.filter(t => {
-    if (!currentTitleSearchTerm) return true;
-    return t.name.toLowerCase().includes(currentTitleSearchTerm) || (t.desc && t.desc.toLowerCase().includes(currentTitleSearchTerm));
-  });
-
-  if (filteredTitles.length === 0) {
-    container.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:24px;color:#94a3b8">Không tìm thấy danh hiệu phù hợp.</div>';
-    return;
-  }
-
-  filteredTitles.forEach(t => {
-    const isUnlocked = t.condition ? t.condition(me?.name) : true;
-    const isEquipped = (t.id === 'none' && !currentTitle) || currentTitle === t.name;
-    const card = document.createElement('div');
-    const isGay = t.isGay || t.name === 'GAY';
-    card.className = `title-card ${isEquipped ? 'selected' : ''} ${isGay ? 'rainbow-rgb-247' : ''}`;
-    card.style.opacity = isUnlocked ? '1' : '0.45';
-
-    if (!isGay) {
-      card.style.color = t.color === 'rainbow' ? '#f43f5e' : (t.color || '#facc15');
-    }
-
-    card.innerHTML = `
-      <div style="font-size:13px;margin-bottom:2px">${t.name}</div>
-      <div style="font-size:10px;opacity:0.8;font-weight:normal">${isEquipped ? '✓ Đang mặc' : isUnlocked ? 'Nhấn để chọn' : '🔒 Khóa'}</div>
-    `;
-
-    card.onclick = () => {
-      if (!isUnlocked) {
-        toast(`🔒 ${t.lockMsg || 'Danh hiệu này đang bị khóa!'}`);
-        return;
-      }
-      selectTitle(t);
-    };
-
-    container.appendChild(card);
-  });
-}
-
-function selectTitle(titleItem) {
-  const chosenTitle = titleItem.id === 'none' ? '' : titleItem.name;
-  if (me) {
-    me.title = chosenTitle;
-    me.av?.setName(me.name, me.title);
-  }
-  localStorage.setItem('gh_selected_title', chosenTitle);
-  syncMyAppearance();
-  updateTitleUI();
-  toast(`👑 Bạn đã trang bị danh hiệu: [${chosenTitle || 'Không'}]`);
-  closeDialog('dlgTitles');
-}
-
-function updateTitleUI() {
-  const t = me?.title || localStorage.getItem('gh_selected_title') || '';
-  const lbl = $('statTitleLabel');
-  if (lbl) {
-    lbl.textContent = t || 'Danh Hiệu';
-  }
-  const btn = $('statTitleBtn');
-  if (btn) {
-    btn.title = t ? `Danh hiệu hiện tại: ${t} (Bấm để xem & đổi danh hiệu)` : 'Bộ Sưu Tập Danh Hiệu (Bấm để chọn danh hiệu)';
-  }
-}
+const titlesController = createTitlesController({
+  $,
+  getMe: () => me,
+  getChips,
+  isAdminVerified,
+  openDialog,
+  closeDialog,
+  syncMyAppearance,
+  toast,
+});
+const { openTitlesDialog, renderTitlesGrid, selectTitle, updateTitleUI } = titlesController;
 
 $('btnTitles').onclick = openTitlesDialog;
 if ($('statTitleBtn')) $('statTitleBtn').onclick = openTitlesDialog;
 
 // ============================================================================
-// ROBLOX ADMIN COMMANDS SYSTEM & PASSWORD AUTHENTICATION ("grinding shit")
+// ROBLOX ADMIN COMMANDS UI (auth & catalog delegated to js/engine/AdminCatalog.js)
 // ============================================================================
-export const ADMIN_SECRET_KEY = 'grinding shit';
-
-export function isAdminVerified() {
-  return localStorage.getItem('gh_admin_verified') === 'true';
-}
-
-export function verifyAdminPassword(pass) {
-  const p = (pass || '').trim().toLowerCase();
-  if (p === ADMIN_SECRET_KEY) {
-    localStorage.setItem('gh_admin_verified', 'true');
-    updateAdminUIStatus();
-    return true;
-  }
-  return false;
-}
-
 function updateAdminUIStatus() {
   const isVerified = isAdminVerified();
   const btnAdmin = $('btnAdminCmds');
@@ -6452,964 +6318,8 @@ function setupBuilderToolsInteraction() {
   });
 }
 
-// ============================================================================
-// ADMIN MOB ATTACK & HUNT SYSTEM (:summon / :attack)
-// Multi-mob support: bat, zombie, dog, creeper, ghost
-// ============================================================================
-function spawnMobAttack(mobType = 'bat', targetName, byAdmin = 'Admin') {
-  const type = (mobType || 'bat').toLowerCase();
-  const mobNames = {
-    bat: '🦇 Dơi Hút Máu Bóng Đêm',
-    zombie: '🧟 Xác Sống Khát Máu',
-    dog: '🐕 Chó Săn Địa Ngục',
-    creeper: '💣 Creeper Phát Nổ',
-    ghost: '👻 Hồn Ma Oán Khí',
-  };
-  const displayName = mobNames[type] || `👾 Quái Vật [${type}]`;
-  toast(`⚡ ${byAdmin} đã phái ${displayName} săn đuổi [${targetName || 'mọi người'}]!`);
-  playSfx('spooky_laugh', 'halloween');
-
-  const mobGroup = new THREE.Group();
-  let leftWing, rightWing, creeperMat, dogLegs = [];
-
-  if (type === 'zombie') {
-    // Zombie: Da xanh, 2 tay duỗi thẳng
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0x4ade80, roughness: 0.6 });
-    const clothesMat = new THREE.MeshStandardMaterial({ color: 0x0284c7 });
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.35, 0.35), skinMat);
-    head.position.y = 1.1;
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.55, 0.25), clothesMat);
-    body.position.y = 0.65;
-    const lArm = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.5), skinMat);
-    lArm.position.set(-0.25, 0.75, 0.25);
-    const rArm = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.5), skinMat);
-    rArm.position.set(0.25, 0.75, 0.25);
-    const legs = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.45, 0.2), new THREE.MeshStandardMaterial({ color: 0x1e293b }));
-    legs.position.y = 0.22;
-    mobGroup.add(head, body, lArm, rArm, legs);
-  } else if (type === 'dog') {
-    // Hound / Dog: 4 chân, thân dài
-    const dogMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.3, 0.7), dogMat);
-    body.position.y = 0.35;
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.3), dogMat);
-    head.position.set(0, 0.5, 0.4);
-    const snout = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.12, 0.18), new THREE.MeshStandardMaterial({ color: 0x1c1917 }));
-    snout.position.set(0, 0.45, 0.58);
-    mobGroup.add(body, head, snout);
-    for (let i = 0; i < 4; i++) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.25, 0.1), dogMat);
-      leg.position.set((i % 2 === 0 ? -0.15 : 0.15), 0.12, (i < 2 ? 0.22 : -0.22));
-      mobGroup.add(leg);
-      dogLegs.push(leg);
-    }
-  } else if (type === 'creeper') {
-    // Creeper: Thân đứng, 4 chân ngắn
-    creeperMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.5 });
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.38, 0.38), creeperMat);
-    head.position.y = 0.95;
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.5, 0.22), creeperMat);
-    body.position.y = 0.52;
-    const face = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.24), new THREE.MeshBasicMaterial({ color: 0x000000 }));
-    face.position.set(0, 0.95, 0.2);
-    mobGroup.add(head, body, face);
-    for (let i = 0; i < 4; i++) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.25, 0.12), creeperMat);
-      leg.position.set((i % 2 === 0 ? -0.12 : 0.12), 0.12, (i < 2 ? 0.1 : -0.1));
-      mobGroup.add(leg);
-    }
-  } else if (type === 'ghost') {
-    // Ghost: Bóng ma trắng mờ
-    const ghostMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, transparent: true, opacity: 0.85, roughness: 0.2 });
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.45, 0.9, 16), ghostMat);
-    body.position.y = 0.6;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.32, 16, 16), ghostMat);
-    head.position.y = 1.05;
-    const lEye = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), new THREE.MeshBasicMaterial({ color: 0x000000 }));
-    lEye.position.set(-0.1, 1.1, 0.28);
-    const rEye = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), new THREE.MeshBasicMaterial({ color: 0x000000 }));
-    rEye.position.set(0.1, 1.1, 0.28);
-    mobGroup.add(body, head, lEye, rEye);
-  } else {
-    // Bat: Mặc định
-    const bodyGeo = new THREE.SphereGeometry(0.35, 12, 12);
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x180024, roughness: 0.4 });
-    const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
-    bodyMesh.position.y = 0.35;
-    mobGroup.add(bodyMesh);
-
-    const eyeGeo = new THREE.SphereGeometry(0.08, 8, 8);
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff0044 });
-    const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
-    leftEye.position.set(-0.14, 0.45, 0.28);
-    const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
-    rightEye.position.set(0.14, 0.45, 0.28);
-    mobGroup.add(leftEye, rightEye);
-
-    const fangGeo = new THREE.ConeGeometry(0.05, 0.16, 6);
-    const fangMat = new THREE.MeshStandardMaterial({ color: 0xffffff });
-    const leftFang = new THREE.Mesh(fangGeo, fangMat);
-    leftFang.rotation.x = Math.PI;
-    leftFang.position.set(-0.1, 0.24, 0.3);
-    const rightFang = new THREE.Mesh(fangGeo, fangMat);
-    rightFang.rotation.x = Math.PI;
-    rightFang.position.set(0.1, 0.24, 0.3);
-    mobGroup.add(leftFang, rightFang);
-
-    const wingShape = new THREE.Shape();
-    wingShape.moveTo(0, 0);
-    wingShape.lineTo(0.6, 0.4);
-    wingShape.lineTo(0.9, 0.1);
-    wingShape.lineTo(0.5, -0.2);
-    wingShape.lineTo(0, 0);
-    const wingGeo = new THREE.ShapeGeometry(wingShape);
-    const wingMat = new THREE.MeshStandardMaterial({ color: 0x3b0764, side: THREE.DoubleSide });
-
-    leftWing = new THREE.Mesh(wingGeo, wingMat);
-    leftWing.position.set(-0.25, 0.35, 0);
-    leftWing.rotation.y = Math.PI;
-
-    rightWing = new THREE.Mesh(wingGeo, wingMat);
-    rightWing.position.set(0.25, 0.35, 0);
-    mobGroup.add(leftWing, rightWing);
-  }
-
-  mobGroup.position.set(me.x * TILE, me.h + 2.5, me.y * TILE);
-  scene.add(mobGroup);
-
-  const startTime = performance.now();
-  const maxDuration = 12000;
-
-  const anim = () => {
-    const elapsed = performance.now() - startTime;
-    if (elapsed > maxDuration) {
-      scene.remove(mobGroup);
-      return;
-    }
-
-    if (leftWing && rightWing) {
-      const wingFlap = Math.sin(elapsed * 0.02) * 0.7;
-      leftWing.rotation.z = wingFlap;
-      rightWing.rotation.z = -wingFlap;
-    }
-    if (dogLegs.length === 4) {
-      const legWalk = Math.sin(elapsed * 0.015) * 0.5;
-      dogLegs[0].rotation.x = legWalk;
-      dogLegs[1].rotation.x = -legWalk;
-      dogLegs[2].rotation.x = -legWalk;
-      dogLegs[3].rotation.x = legWalk;
-    }
-    if (creeperMat && elapsed > 2000 && Math.sin(elapsed * 0.03) > 0.3) {
-      creeperMat.color.setHex(0xffffff);
-    } else if (creeperMat) {
-      creeperMat.color.setHex(0x16a34a);
-    }
-
-    let tx = me.x * TILE;
-    let ty = me.h + 0.5;
-    let tz = me.y * TILE;
-
-    if (targetName && !isAdminTarget(targetName, me.name)) {
-      const pEntry = findPeerByName(targetName);
-      if (pEntry) {
-        tx = pEntry[1].x * TILE;
-        ty = (pEntry[1].h || 0) + 0.5;
-        tz = pEntry[1].y * TILE;
-      }
-    }
-
-    const dx = tx - mobGroup.position.x;
-    const dy = ty - mobGroup.position.y;
-    const dz = tz - mobGroup.position.z;
-    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-
-    if (dist > 0.55) {
-      mobGroup.position.x += (dx / dist) * 0.24;
-      mobGroup.position.y += (dy / dist) * 0.24;
-      mobGroup.position.z += (dz / dist) * 0.24;
-      mobGroup.lookAt(tx, ty, tz);
-      requestAnimationFrame(anim);
-    } else {
-      playSfx('explosion', 'tet');
-      playSfx('splat', 'halloween');
-
-      if (isAdminTarget(targetName, me.name) || !targetName) {
-        me.av?.showTomatoSplat?.();
-        document.body.classList.add('earthquake-active');
-        setTimeout(() => document.body.classList.remove('earthquake-active'), 1200);
-
-        if (!adminGodMode && !window.adminGodMode) {
-          toast(`💀 BẠN ĐÃ BỊ ${displayName.toUpperCase()} HẠ GỤC VỀ 0 HP! Đang hồi sinh...`);
-          me.av?.spawnLegoPop?.(0, 1.2, 0);
-          me.av?.setLimbState?.({ head: false, leftArm: false, rightArm: false, legs: false });
-          setTimeout(() => {
-            me.x = 14.5;
-            me.y = 18.5;
-            me.h = 0;
-            me.vy = 0;
-            if (me.av?.root) me.av.root.position.set(me.x * TILE, 0, me.y * TILE);
-            me.av?.setLimbState?.({ head: true, leftArm: true, rightArm: true, legs: true });
-            toast('✨ Bạn đã hồi sinh nguyên vẹn tại điểm xuất phát!');
-          }, 1500);
-        } else {
-          toast('🛡️ BẬT BẤT TỬ (GOD MODE): Quái cắn không xi nhê!');
-        }
-      }
-
-      peers.forEach(p => {
-        if (isAdminTarget(targetName, p.name)) {
-          p.av?.showTomatoSplat?.();
-          p.av?.spawnLegoPop?.(0, 1.2, 0);
-          p.av?.playEmote?.('scared');
-        }
-      });
-
-      scene.remove(mobGroup);
-    }
-  };
-
-  requestAnimationFrame(anim);
-}
-
-// ============================================================================
-// ADMIN CLONE HORDE & GUILLOTINE SYSTEM
-// ============================================================================
-function spawnCloneHorde(targetName) {
-  toast(`👥 ĐÃ TRIỆU HỒI ĐÀN PHÂN THÂN TRUY LÙNG [${targetName || 'Mục tiêu'}]!`);
-  playSfx('spooky_laugh', 'halloween');
-
-  let tx = me.x * TILE;
-  let tz = me.y * TILE;
-  if (targetName && !isAdminTarget(targetName, me.name)) {
-    const pEntry = findPeerByName(targetName);
-    if (pEntry) {
-      tx = pEntry[1].x * TILE;
-      tz = pEntry[1].y * TILE;
-    }
-  }
-
-  const clones = [];
-  const hordeGroup = new THREE.Group();
-  scene.add(hordeGroup);
-
-  for (let i = 0; i < 10; i++) {
-    const angle = (i / 10) * Math.PI * 2;
-    const dist = 6 + Math.random() * 3;
-    const cloneMesh = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.5 });
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), mat);
-    head.position.y = 1.0;
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.5, 0.22), mat);
-    body.position.y = 0.6;
-    const legs = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.4, 0.2), mat);
-    legs.position.y = 0.2;
-    cloneMesh.add(head, body, legs);
-    cloneMesh.position.set(tx + Math.cos(angle) * dist, 0, tz + Math.sin(angle) * dist);
-    hordeGroup.add(cloneMesh);
-    clones.push(cloneMesh);
-  }
-
-  const startT = performance.now();
-  const animClones = () => {
-    const elapsed = performance.now() - startT;
-    if (elapsed > 7000) {
-      scene.remove(hordeGroup);
-      return;
-    }
-
-    let allHit = true;
-    clones.forEach(c => {
-      const cdx = tx - c.position.x;
-      const cdz = tz - c.position.z;
-      const cdist = Math.sqrt(cdx * cdx + cdz * cdz);
-      if (cdist > 0.4) {
-        allHit = false;
-        c.position.x += (cdx / cdist) * 0.18;
-        c.position.z += (cdz / cdist) * 0.18;
-        c.lookAt(tx, 0.5, tz);
-        c.rotation.z = Math.sin(elapsed * 0.02) * 0.15;
-      }
-    });
-
-    if (!allHit) {
-      requestAnimationFrame(animClones);
-    } else {
-      playSfx('explosion', 'tet');
-      if (isAdminTarget(targetName, me.name) || !targetName) {
-        me.av?.spawnLegoPop?.(0, 1.2, 0);
-        toast(`💀 ĐÀN PHÂN THÂN ĐÃ TÚM ĐƯỢC VÀ DẬP BẠN TƠI TẢ!`);
-        me.vy = 8;
-      }
-      scene.remove(hordeGroup);
-    }
-  };
-  requestAnimationFrame(animClones);
-}
-
-function spawnGuillotineStrike(targetName) {
-  toast(`⚔️ MÁY CHÉM GUILLOTINE KHỔNG LỒ GIÁNG XUỐNG [${targetName || 'Mục tiêu'}]!`);
-  let tx = me.x * TILE;
-  let tz = me.y * TILE;
-  if (targetName && !isAdminTarget(targetName, me.name)) {
-    const pEntry = findPeerByName(targetName);
-    if (pEntry) {
-      tx = pEntry[1].x * TILE;
-      tz = pEntry[1].y * TILE;
-    }
-  }
-
-  const gGroup = new THREE.Group();
-  gGroup.position.set(tx, 0, tz);
-
-  // Khung máy chém bằng gỗ
-  const woodMat = new THREE.MeshStandardMaterial({ color: 0x5c2b14, roughness: 0.8 });
-  const p1 = new THREE.Mesh(new THREE.BoxGeometry(0.2, 4.2, 0.2), woodMat);
-  p1.position.set(-0.6, 2.1, 0);
-  const p2 = new THREE.Mesh(new THREE.BoxGeometry(0.2, 4.2, 0.2), woodMat);
-  p2.position.set(0.6, 2.1, 0);
-  const topBar = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.3, 0.25), woodMat);
-  topBar.position.set(0, 4.1, 0);
-
-  // Lưỡi dao sắc bén
-  const bladeMat = new THREE.MeshStandardMaterial({ color: 0xd1d5db, metalness: 0.9, roughness: 0.2 });
-  const blade = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.5, 0.06), bladeMat);
-  blade.position.set(0, 3.8, 0);
-
-  gGroup.add(p1, p2, topBar, blade);
-  scene.add(gGroup);
-
-  const startT = performance.now();
-  const animBlade = () => {
-    const elapsed = performance.now() - startT;
-    if (elapsed < 800) {
-      // Dao đứng im trên đỉnh rung rung
-      blade.position.x = (Math.random() - 0.5) * 0.04;
-      requestAnimationFrame(animBlade);
-    } else if (elapsed < 1200) {
-      // Rơi vút xuống
-      const progress = (elapsed - 800) / 400;
-      blade.position.y = 3.8 - progress * 2.5;
-      requestAnimationFrame(animBlade);
-    } else {
-      // Trúng đích: XOẸT!
-      playSfx('wood');
-      playSfx('splat', 'halloween');
-      if (isAdminTarget(targetName, me.name) || !targetName) {
-        me.av?.spawnLegoPop?.(0, 1.4, 0);
-        me.av?.setLimbState?.({ head: false });
-        toast('🪓 XOẸT! Bạn đã bị chém bay đầu rơi Lego!');
-        setTimeout(() => {
-          me.av?.setLimbState?.({ head: true });
-        }, 3500);
-      }
-      peers.forEach(p => {
-        if (isAdminTarget(targetName, p.name)) {
-          p.av?.spawnLegoPop?.(0, 1.4, 0);
-          p.av?.setLimbState?.({ head: false });
-          setTimeout(() => p.av?.setLimbState?.({ head: true }), 3500);
-        }
-      });
-      setTimeout(() => scene.remove(gGroup), 1800);
-    }
-  };
-  requestAnimationFrame(animBlade);
-}
-
-// ============================================================================
-// TRƯỜNG GIANG SLIME CUBE TROLL ENTITY (:truonggiang)
-// Minecraft style slime bouncing cube with 6-sided comedian Trường Giang face,
-// hopping around and chasing a random non-admin player with funny quotes
-// ============================================================================
-const activeTruongGiangSlimes = new Map();
-const MAX_TRUONGGIANG_SLIMES = 12;
-let truongGiangTexture = null;
-let truongGiangTextureUsers = 0;
-
-export function removeTruongGiangSlime(entityId = null) {
-  const slimes = entityId
-    ? [activeTruongGiangSlimes.get(entityId)].filter(Boolean)
-    : Array.from(activeTruongGiangSlimes.values());
-  for (const slime of slimes) {
-    if (slime.animFrame) cancelAnimationFrame(slime.animFrame);
-    if (slime.speechTimer) clearTimeout(slime.speechTimer);
-    if (slime.speechEl) slime.speechEl.remove();
-    scene.remove(slime.group);
-    slime.group.traverse(object => {
-      if (!object.isMesh) return;
-      object.geometry.dispose();
-      const materials = Array.isArray(object.material) ? object.material : [object.material];
-      materials.forEach(material => material.dispose());
-    });
-    activeTruongGiangSlimes.delete(slime.entityId);
-    truongGiangTextureUsers--;
-  }
-  if (truongGiangTextureUsers === 0 && truongGiangTexture) {
-    truongGiangTexture.dispose();
-    truongGiangTexture = null;
-  }
-}
-
-function showTruongGiangImpact(targetId) {
-  if (targetId !== net?.selfId) return;
-  me.vx = (Math.random() - 0.5) * 6;
-  me.vy = 4;
-  me.av?.showTomatoSplat?.();
-  playSfx('truonggiang_catch', 'casino');
-  toast('Bạn đã bị DÊ !');
-
-  const flash = document.createElement('div');
-  flash.className = 'truonggiang-hit-flash';
-  document.body.appendChild(flash);
-  requestAnimationFrame(() => flash.classList.add('visible'));
-  setTimeout(() => flash.remove(), 280);
-}
-
-export function spawnTruongGiangSlime(targetName = null, byAdmin = 'Admin', options = {}) {
-  const target = targetName || me.name;
-  const entityId = options.entityId || `${net?.selfId || 'local'}:${Date.now()}:${Math.random()}`;
-  removeTruongGiangSlime(entityId);
-  if (activeTruongGiangSlimes.size >= MAX_TRUONGGIANG_SLIMES) {
-    if (!options.entityId) toast(`⚠️ Đã đạt giới hạn ${MAX_TRUONGGIANG_SLIMES} slime Trường Giang cùng lúc.`);
-    return;
-  }
-  const ownerId = options.ownerId || net?.selfId;
-  const targetId = options.targetId || net?.selfId;
-  const isAuthority = ownerId === net?.selfId;
-
-  toast(`🤪 ${byAdmin} đã triệu hồi Khối Slime TRƯỜNG GIANG săn đuổi [${target}]!`);
-  playSfx('duck_quack', 'casino');
-
-  const slimeGroup = new THREE.Group();
-  if (!truongGiangTexture) {
-    truongGiangTexture = new THREE.TextureLoader().load('assets/truonggiang.webp');
-    truongGiangTexture.colorSpace = THREE.SRGBColorSpace;
-  }
-  const tgTex = truongGiangTexture;
-  truongGiangTextureUsers++;
-
-  const cubeGeo = new THREE.BoxGeometry(1.25, 1.25, 1.25);
-  // Apply Trường Giang face to all 6 faces of the cube
-  const cubeMat = new THREE.MeshStandardMaterial({
-    map: tgTex,
-    roughness: 0.35,
-    metalness: 0.1,
-  });
-  const slimeMesh = new THREE.Mesh(cubeGeo, cubeMat);
-  slimeMesh.castShadow = true;
-  slimeMesh.position.y = 0.625;
-  slimeGroup.add(slimeMesh);
-
-  slimeGroup.position.set(
-    Number.isFinite(options.spawnX) ? options.spawnX : me.x * TILE + 2,
-    0,
-    Number.isFinite(options.spawnZ) ? options.spawnZ : me.y * TILE + 2,
-  );
-  scene.add(slimeGroup);
-
-  // Speech bubble DOM element attached to 3D world position
-  const speechEl = document.createElement('div');
-  speechEl.className = 'speech-bubble-3d';
-  speechEl.style.display = 'none';
-  document.body.appendChild(speechEl);
-
-  const funnyQuotes = [
-    'Ủa alo?! Gì dị ba?! 😱',
-    'Ai đó cứu tui dới chèn ơi! 😭',
-    'Em xui quá anh em ơi! 🤦‍♂️',
-    'Mười Khó tới kiếm chuyện nè! 💥',
-    'Chạy đâu cho thoát hả cưng! 🏃💨',
-    'Nhìn cái mặt tui quạu ghê hôn?! 😡',
-    'Trời ơi là trời! Đau ruột thừa ghê! 🤣',
-    'Bữa nay xui tận mạng rồi! 💀',
-    'Ủa em làm cái gì sai hả đại ca?! 🥺',
-    'Đứng lại đó nói chiện đàng hoàng coi! 🥊',
-    'Né ra coi, mỡ nó dồn lên não rồi! 😂',
-  ];
-
-  function showSpeech(text, durationMs = 2800) {
-    speechEl.textContent = text;
-    speechEl.style.display = 'block';
-    if (slime.speechTimer) clearTimeout(slime.speechTimer);
-    slime.speechTimer = setTimeout(() => {
-      speechEl.style.display = 'none';
-      slime.speechTimer = null;
-    }, durationMs);
-  }
-
-  let vy = 0;
-  let onGround = true;
-  let hopTimer = 0.4;
-  let pesterCooldown = 0;
-  let lastTime = performance.now();
-  let lastStateBroadcastAt = 0;
-  let stateSequence = 0;
-  let impactId = 0;
-
-  const slime = {
-    group: slimeGroup,
-    mesh: slimeMesh,
-    speechEl,
-    speechTimer: null,
-    target,
-    targetId,
-    ownerId,
-    entityId,
-    isAuthority,
-    impactId,
-    lastStateSequence: 0,
-    lastStateAt: performance.now(),
-    remotePosition: slimeGroup.position.clone(),
-    remoteRotationY: 0,
-    remoteMeshRotationX: 0,
-    remoteMeshScale: slimeMesh.scale.clone(),
-    animFrame: null,
-  };
-  activeTruongGiangSlimes.set(entityId, slime);
-  showSpeech('Mười Khó xuất chiêu! Chạy đâu con sâu! 🏃💨', 3200);
-
-  function updateSlime() {
-    const active = activeTruongGiangSlimes.get(entityId);
-    if (!active) return;
-
-    const now = performance.now();
-    const dt = Math.min((now - lastTime) / 1000, 0.1);
-    lastTime = now;
-
-    if (!isAuthority) {
-      if (now - active.lastStateAt > 1500) {
-        removeTruongGiangSlime(entityId);
-        return;
-      }
-      slimeGroup.position.lerp(active.remotePosition, Math.min(1, dt * 12));
-      slimeGroup.rotation.y += (active.remoteRotationY - slimeGroup.rotation.y) * Math.min(1, dt * 12);
-      slimeMesh.rotation.x += (active.remoteMeshRotationX - slimeMesh.rotation.x) * Math.min(1, dt * 12);
-      slimeMesh.scale.lerp(active.remoteMeshScale, Math.min(1, dt * 12));
-    } else {
-      pesterCooldown = Math.max(0, pesterCooldown - dt);
-      let tx = me.x * TILE;
-      let tz = me.y * TILE;
-      if (targetId !== net?.selfId) {
-        const targetPeer = peers.get(targetId);
-        if (targetPeer) {
-          tx = targetPeer.x * TILE;
-          tz = targetPeer.y * TILE;
-        }
-      }
-
-      const dx = tx - slimeGroup.position.x;
-      const dz = tz - slimeGroup.position.z;
-      const dist = Math.hypot(dx, dz);
-
-      if (onGround) {
-        hopTimer -= dt;
-        slimeMesh.scale.set(1.4, 0.6, 1.4);
-
-        if (hopTimer <= 0) {
-          onGround = false;
-          vy = 7.0 + Math.random() * 2.5;
-          slimeMesh.scale.set(0.75, 1.4, 0.75);
-          hopTimer = 0.6 + Math.random() * 0.4;
-          playSfx('plinko_peg', 'casino');
-        }
-      } else {
-        vy -= 22.0 * dt;
-        slimeGroup.position.y += vy * dt;
-
-        if (dist > 0.3) {
-          const speed = 4.8;
-          slimeGroup.position.x += (dx / dist) * speed * dt;
-          slimeGroup.position.z += (dz / dist) * speed * dt;
-          slimeGroup.rotation.y = Math.atan2(dx, dz);
-        }
-
-        slimeMesh.rotation.x += dt * 3.5;
-
-        if (slimeGroup.position.y <= 0) {
-          slimeGroup.position.y = 0;
-          vy = 0;
-          onGround = true;
-          slimeMesh.rotation.x = 0;
-          slimeMesh.scale.set(1.4, 0.6, 1.4);
-          playSfx('plinko_peg', 'casino');
-
-          if (dist < 2.0 && pesterCooldown <= 0) {
-            pesterCooldown = 3.0;
-            const randomQuote = funnyQuotes[Math.floor(Math.random() * funnyQuotes.length)];
-            showSpeech(randomQuote, 2500);
-            impactId += 1;
-            active.impactId = impactId;
-            showTruongGiangImpact(targetId);
-          }
-        }
-      }
-
-      if (net && now - lastStateBroadcastAt >= 100) {
-        lastStateBroadcastAt = now;
-        net.send('op', {
-          k: 'admin_truonggiang_state',
-          entityId,
-          ownerId,
-          target,
-          targetId,
-          by: byAdmin,
-          spawnX: Number.isFinite(options.spawnX) ? options.spawnX : me.x * TILE + 2,
-          spawnZ: Number.isFinite(options.spawnZ) ? options.spawnZ : me.y * TILE + 2,
-          stateSequence: ++stateSequence,
-          x: slimeGroup.position.x,
-          y: slimeGroup.position.y,
-          z: slimeGroup.position.z,
-          rotationY: slimeGroup.rotation.y,
-          meshRotationX: slimeMesh.rotation.x,
-          meshScale: slimeMesh.scale.toArray(),
-          impactId,
-          impactTargetId: targetId,
-          v: Date.now(),
-        });
-      }
-    }
-
-    if (speechEl.style.display !== 'none' && camera) {
-      const slimePos = slimeGroup.position.clone();
-      slimePos.y += 1.8;
-      slimePos.project(camera);
-      if (slimePos.z < 1) {
-        const sx = (slimePos.x * 0.5 + 0.5) * window.innerWidth;
-        const sy = (-(slimePos.y * 0.5) + 0.5) * window.innerHeight;
-        speechEl.style.left = `${sx}px`;
-        speechEl.style.top = `${sy}px`;
-      } else {
-        speechEl.style.display = 'none';
-      }
-    }
-
-    active.animFrame = requestAnimationFrame(updateSlime);
-  }
-
-  slime.animFrame = requestAnimationFrame(updateSlime);
-}
-
-// ============================================================================
-// ADMIN VISUAL FX: LASER, BLACK HOLE, CONFETTI, TORNADO
-// ============================================================================
-function spawnLaserStrike(x, y, targetName, byAdmin = 'Admin') {
-  toast(`⚡ ${byAdmin} ĐÃ GIÁNG CHÙM TIA LASER HỦY DIỆT XUỐNG [${targetName || 'Mục tiêu'}]!`);
-  playSfx('explosion', 'tet');
-
-  const laserGeo = new THREE.CylinderGeometry(0.28, 0.45, 36, 16);
-  const laserMat = new THREE.MeshBasicMaterial({
-    color: 0xff0033,
-    transparent: true,
-    opacity: 0.92,
-  });
-  const laserMesh = new THREE.Mesh(laserGeo, laserMat);
-  laserMesh.position.set(x * TILE, 18, y * TILE);
-  scene.add(laserMesh);
-
-  const ringGeo = new THREE.RingGeometry(0.2, 1.8, 32);
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: 0xffdd00,
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.9,
-  });
-  const ringMesh = new THREE.Mesh(ringGeo, ringMat);
-  ringMesh.rotation.x = -Math.PI / 2;
-  ringMesh.position.set(x * TILE, 0.08, y * TILE);
-  scene.add(ringMesh);
-
-  const flash = document.createElement('div');
-  flash.className = 'laser-flash-overlay';
-  document.body.appendChild(flash);
-  setTimeout(() => flash.remove(), 700);
-
-  if (isAdminTarget(targetName, me.name)) {
-    me.vy = 8;
-    me.h += 1.2;
-    me.av?.showTomatoSplat?.();
-    document.body.classList.add('earthquake-active');
-    setTimeout(() => document.body.classList.remove('earthquake-active'), 1000);
-  }
-
-  peers.forEach(p => {
-    if (isAdminTarget(targetName, p.name)) {
-      p.av?.showTomatoSplat?.();
-    }
-  });
-
-  let start = performance.now();
-  const anim = () => {
-    const elapsed = performance.now() - start;
-    if (elapsed > 600) {
-      scene.remove(laserMesh);
-      scene.remove(ringMesh);
-      laserGeo.dispose();
-      laserMat.dispose();
-      ringGeo.dispose();
-      ringMat.dispose();
-      return;
-    }
-    const f = 1 - (elapsed / 600);
-    laserMat.opacity = f * 0.92;
-    ringMat.opacity = f * 0.9;
-    ringMesh.scale.set(1 + (1 - f) * 1.5, 1 + (1 - f) * 1.5, 1);
-    requestAnimationFrame(anim);
-  };
-  requestAnimationFrame(anim);
-}
-
-function spawnBlackHole(byAdmin = 'Admin') {
-  toast(`🌌 ${byAdmin} ĐÃ MỞ RA MỘT HỐ ĐEN VŨ TRỤ HÚT XOÁY TOÀN PHÒNG!`);
-  playSfx('explosion', 'tet');
-
-  const bhGroup = new THREE.Group();
-  const coreGeo = new THREE.SphereGeometry(1.6, 24, 24);
-  const coreMat = new THREE.MeshBasicMaterial({ color: 0x05010a });
-  const coreMesh = new THREE.Mesh(coreGeo, coreMat);
-  bhGroup.add(coreMesh);
-
-  const ringGeo = new THREE.RingGeometry(1.8, 3.8, 32);
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: 0x9333ea,
-    side: THREE.DoubleSide,
-    transparent: true,
-    opacity: 0.8,
-  });
-  const ringMesh = new THREE.Mesh(ringGeo, ringMat);
-  ringMesh.rotation.x = Math.PI / 3;
-  bhGroup.add(ringMesh);
-
-  bhGroup.position.set(14.5 * TILE, 3.2, 18.5 * TILE);
-  scene.add(bhGroup);
-
-  const startTime = performance.now();
-  const duration = 4000;
-
-  const anim = () => {
-    const elapsed = performance.now() - startTime;
-    if (elapsed > duration) {
-      scene.remove(bhGroup);
-      playSfx('explosion', 'tet');
-      const angle = Math.random() * Math.PI * 2;
-      me.vy = 7;
-      me.x += Math.cos(angle) * 3;
-      me.y += Math.sin(angle) * 3;
-      toast('💥 HỐ ĐEN PHÁT NỔ TỐNG VĂNG TẤT CẢ RA NGOÀI!');
-      return;
-    }
-
-    bhGroup.rotation.y += 0.08;
-    ringMesh.rotation.z += 0.12;
-
-    const dx = 14.5 - me.x;
-    const dy = 18.5 - me.y;
-    const d = Math.hypot(dx, dy);
-    if (d > 0.8) {
-      me.x += (dx / d) * 0.08;
-      me.y += (dy / d) * 0.08;
-      me.h = Math.min(2.5, me.h + 0.02);
-    }
-
-    requestAnimationFrame(anim);
-  };
-  requestAnimationFrame(anim);
-}
-
-function spawnConfettiShower(byAdmin = 'Admin') {
-  toast(`🎉 ${byAdmin} BẮN PHÁO HOA GIẤY CẦU VỒNG TOÀN SERVER!`);
-  playSfx('plinko_win', 'casino');
-
-  const confettiCount = 90;
-  const colors = [0xef4444, 0x3b82f6, 0x10b981, 0xfacc15, 0xec4899, 0x8b5cf6, 0x06b6d4];
-  const items = [];
-
-  for (let i = 0; i < confettiCount; i++) {
-    const geo = new THREE.PlaneGeometry(0.18, 0.18);
-    const mat = new THREE.MeshBasicMaterial({
-      color: colors[Math.floor(Math.random() * colors.length)],
-      side: THREE.DoubleSide,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(
-      (14.5 + (Math.random() - 0.5) * 22) * TILE,
-      7 + Math.random() * 5,
-      (18.5 + (Math.random() - 0.5) * 22) * TILE
-    );
-    scene.add(mesh);
-    items.push({
-      mesh,
-      geo,
-      mat,
-      vy: 1.5 + Math.random() * 2,
-      rx: (Math.random() - 0.5) * 6,
-      ry: (Math.random() - 0.5) * 6,
-    });
-  }
-
-  const startTime = performance.now();
-  const anim = () => {
-    const elapsed = performance.now() - startTime;
-    if (elapsed > 4500) {
-      items.forEach(it => {
-        scene.remove(it.mesh);
-        it.geo.dispose();
-        it.mat.dispose();
-      });
-      return;
-    }
-    const dt = 0.016;
-    items.forEach(it => {
-      it.mesh.position.y -= it.vy * dt;
-      it.mesh.rotation.x += it.rx * dt;
-      it.mesh.rotation.y += it.ry * dt;
-    });
-    requestAnimationFrame(anim);
-  };
-  requestAnimationFrame(anim);
-}
-
-function spawnTornado(targetName, byAdmin = 'Admin') {
-  toast(`🌪️ ${byAdmin} ĐÃ THẢ LỐC XOÁY CUỐN BAY [${targetName || 'Mọi người'}]!`);
-  playSfx('spooky_laugh', 'halloween');
-
-  const tornadoGroup = new THREE.Group();
-  for (let i = 0; i < 7; i++) {
-    const r = 0.4 + i * 0.28;
-    const ringGeo = new THREE.RingGeometry(r - 0.05, r + 0.05, 16);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x94a3b8,
-      transparent: true,
-      opacity: 0.65,
-      side: THREE.DoubleSide,
-    });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.rotation.x = Math.PI / 2;
-    ring.position.y = i * 0.65;
-    tornadoGroup.add(ring);
-  }
-
-  let tx = me.x * TILE;
-  let tz = me.y * TILE;
-  if (targetName && !isAdminTarget(targetName, me.name)) {
-    const pEntry = findPeerByName(targetName);
-    if (pEntry) {
-      tx = pEntry[1].x * TILE;
-      tz = pEntry[1].y * TILE;
-    }
-  }
-
-  tornadoGroup.position.set(tx, 0.2, tz);
-  scene.add(tornadoGroup);
-
-  const startTime = performance.now();
-  const anim = () => {
-    const elapsed = performance.now() - startTime;
-    if (elapsed > 4000) {
-      scene.remove(tornadoGroup);
-      return;
-    }
-    tornadoGroup.rotation.y += 0.25;
-    if (isAdminTarget(targetName, me.name)) {
-      me.vy = 8.5;
-      me.r += 0.2;
-    }
-    requestAnimationFrame(anim);
-  };
-  requestAnimationFrame(anim);
-}
-
-// ============================================================================
-// ADMIN COMMAND SUGGESTIONS (AUTOCOMPLETE) & IMMEDIATE MODAL CLOSE
-// ============================================================================
-export const ADMIN_COMMAND_CATALOG = [
-  // 1. Quản lý người chơi
-  { cmd: ':kick', usage: ':kick <tên>', desc: 'Đuổi người chơi ra khỏi phòng' },
-  { cmd: ':ban', usage: ':ban <tên>', desc: 'Cấm người chơi vào lại phòng' },
-  { cmd: ':unban', usage: ':unban <tên>', desc: 'Gỡ lệnh cấm cho người chơi' },
-  { cmd: ':mute', usage: ':mute <tên>', desc: 'Cấm chat người chơi' },
-  { cmd: ':unmute', usage: ':unmute <tên>', desc: 'Gỡ cấm chat' },
-  { cmd: ':jail', usage: ':jail <tên>', desc: 'Nhốt người chơi vào lồng giam' },
-  { cmd: ':unjail', usage: ':unjail <tên>', desc: 'Thả tự do khỏi lồng giam' },
-  { cmd: ':freeze', usage: ':freeze <tên>', desc: 'Đóng băng bất động' },
-  { cmd: ':thaw', usage: ':thaw <tên>', desc: 'Rã đông, di chuyển lại' },
-  { cmd: ':god', usage: ':god', desc: 'Bật chế độ bất tử (God Mode)' },
-  { cmd: ':ungod', usage: ':ungod', desc: 'Tắt chế độ bất tử' },
-  { cmd: ':kill', usage: ':kill <tên>', desc: 'Hạ gục người chơi (0 HP)' },
-  { cmd: ':respawn', usage: ':respawn <tên>', desc: 'Hồi sinh về điểm xuất phát' },
-  { cmd: ':bring', usage: ':bring <tên>', desc: 'Kéo người chơi lại gần mình' },
-  { cmd: ':to', usage: ':to <tên>', desc: 'Dịch chuyển mình tới người chơi' },
-  { cmd: ':tp', usage: ':tp <tên1> <tên2>', desc: 'Dịch chuyển người 1 tới người 2' },
-
-  // 2. Nhân vật & Xây dựng
-  { cmd: ':speed', usage: ':speed <hệ số>', desc: 'Tốc độ chạy (mặc định 1.0, vd :speed 5)' },
-  { cmd: ':jp', usage: ':jp <lực>', desc: 'Lực nhảy cao (mặc định 8.2, vd :jp 18)' },
-  { cmd: ':fly', usage: ':fly', desc: 'Bật chế độ bay tự do (Space bay, Shift hạ)' },
-  { cmd: ':unfly', usage: ':unfly', desc: 'Tắt chế độ bay' },
-  { cmd: ':noclip', usage: ':noclip', desc: 'Đi xuyên qua tất cả các bức tường' },
-  { cmd: ':clip', usage: ':clip', desc: 'Tắt đi xuyên tường (bật lại va chạm)' },
-  { cmd: ':invisible', usage: ':invisible', desc: 'Tàng hình hoàn toàn' },
-  { cmd: ':visible', usage: ':visible', desc: 'Hiện hình trở lại' },
-  { cmd: ':size', usage: ':size <hệ số>', desc: 'Phóng to/thu nhỏ nhân vật (vd :size 3)' },
-  { cmd: ':giant', usage: ':giant <tên>', desc: 'Hóa người khổng lồ 3.5x' },
-  { cmd: ':tiny', usage: ':tiny <tên>', desc: 'Hóa người tí hon 0.35x' },
-  { cmd: ':golden', usage: ':golden <tên>', desc: 'Hóa Tượng Vàng Midas lấp lánh' },
-  { cmd: ':ghost', usage: ':ghost <tên>', desc: 'Hóa Hồn Ma trong suốt bồng bềnh' },
-  { cmd: ':rainbow', usage: ':rainbow <tên>', desc: 'Hào quang cầu vồng RGB rực rỡ' },
-  { cmd: ':btools', usage: ':btools', desc: 'Bật/tắt công cụ xây dựng khối 3D Roblox' },
-  { cmd: ':build', usage: ':build', desc: 'Bật công cụ xây dựng khối 3D Roblox' },
-
-  // 3. Thế giới & Môi trường
-  { cmd: ':time', usage: ':time <day|night>', desc: 'Đổi thời gian ngày hoặc đêm' },
-  { cmd: ':gravity', usage: ':gravity <số>', desc: 'Đổi trọng lực (mặc định 20, vd :gravity 5)' },
-  { cmd: ':gravityflip', usage: ':gravityflip', desc: 'Đảo ngược trọng lực lộn ngược lên trần' },
-  { cmd: ':matrix', usage: ':matrix', desc: 'Slow-Motion làm chậm thời gian 5 giây' },
-  { cmd: ':blackhole', usage: ':blackhole', desc: 'Hố đen vũ trụ hút xoáy toàn bộ server' },
-  { cmd: ':confetti', usage: ':confetti', desc: 'Bắn pháo hoa giấy kim tuyến cầu vồng' },
-  { cmd: ':sm', usage: ':sm <nội dung>', desc: 'Gửi biểu ngữ thông báo lớn toàn phòng' },
-  { cmd: ':shutdown', usage: ':shutdown', desc: 'Đóng phòng ngay lập tức' },
-
-  // 4. Hỗn loạn & Troll (Quyền Nhà Nước)
-  { cmd: ':casino', usage: ':casino', desc: 'Dịch chuyển tức thời vào Mật Thất Casino & Pub Hoàng Gia' },
-  { cmd: ':speakeasy', usage: ':speakeasy', desc: 'Dịch chuyển tức thời vào Mật Thất Casino & Pub Hoàng Gia' },
-  { cmd: ':dinnerbone', usage: ':dinnerbone <tên>', desc: 'Lật ngược 180 độ đầu dưới đất chân trên trời (Minecraft)' },
-  { cmd: ':clone', usage: ':clone <tên>', desc: 'Triệu hồi 10 phân thân chạy đuổi theo đè bẹp mục tiêu' },
-  { cmd: ':guillotine', usage: ':guillotine <tên>', desc: 'Thả máy chém rơi từ trời giáng xuống chặt bay đầu Lego pop' },
-  { cmd: ':laser', usage: ':laser <tên>', desc: 'Bắn chùm tia laser hủy diệt từ trời giáng xuống' },
-  { cmd: ':tornado', usage: ':tornado <tên>', desc: 'Lốc xoáy hất tung người chơi lên trời' },
-  { cmd: ':summon', usage: ':summon <bat|zombie|dog|creeper|ghost> <tên>', desc: 'Thả quái vật săn đuổi cắn mất máu về 0 HP' },
-  { cmd: ':attack', usage: ':attack <tên>', desc: 'Điều khiển quái vật cắn cạn máu mục tiêu' },
-  { cmd: ':headless', usage: ':headless <tên>', desc: 'Tháo bay đầu của người chơi rớt Lego' },
-  { cmd: ':disarm', usage: ':disarm <tên>', desc: 'Tháo mất 2 cánh tay' },
-  { cmd: ':amputate', usage: ':amputate <tên>', desc: 'Tháo rụng tứ chi' },
-  { cmd: ':lego', usage: ':lego <tên>', desc: 'Nổ tung cơ thể thành các khối Lego rời rạc' },
-  { cmd: ':rearm', usage: ':rearm <tên>', desc: 'Lắp ráp lại tứ chi nguyên vẹn' },
-  { cmd: ':heal', usage: ':heal <tên>', desc: 'Hồi phục máu và rửa sạch vết cà chua' },
-  { cmd: ':spin', usage: ':spin <tên>', desc: 'Làm người chơi xoay mòng mòng chóng mặt' },
-  { cmd: ':spinall', usage: ':spinall', desc: 'Làm toàn bộ server xoay tít mù' },
-  { cmd: ':disco', usage: ':disco', desc: 'Bật/tắt sàn nhảy Disco lung linh' },
-  { cmd: ':earthquake', usage: ':earthquake', desc: 'Kích hoạt động đất rung chuyển màn hình' },
-  { cmd: ':nuke', usage: ':nuke', desc: 'Kích nổ bom hạt nhân chói lóa' },
-  { cmd: ':rocket', usage: ':rocket <tên>', desc: 'Bắn bay vút lên trời như tên lửa' },
-  { cmd: ':slap', usage: ':slap <tên>', desc: 'Tát bay người chơi kèm ném cà chua' },
-  { cmd: ':danceall', usage: ':danceall', desc: 'Bắt toàn bộ server cùng nhảy múa' },
-  { cmd: ':flex', usage: ':flex [tên]', desc: 'Flex cơ bắp đồng bộ (chỉ hiệu ứng)' },
-  { cmd: ':flexall', usage: ':flexall', desc: 'Cho toàn server cùng flex cơ bắp' },
-  { cmd: ':clown', usage: ':clown <tên>', desc: 'Đội mũ bí ngô hề hước' },
-  { cmd: ':fire', usage: ':fire <tên>', desc: 'Gắn lửa bốc cháy bập bùng' },
-  { cmd: ':blind', usage: ':blind <tên>', desc: 'Làm tối đen màn hình mục tiêu' },
-  { cmd: ':unblind', usage: ':unblind <tên>', desc: 'Gỡ tối đen màn hình mục tiêu' },
-  { cmd: ':blindall', usage: ':blindall', desc: 'Làm tối đen màn hình toàn server' },
-  { cmd: ':truonggiang', usage: ':truonggiang [tên]', desc: 'Thả Khối Slime Trường Giang 6 mặt nhảy tâng tâng rượt đuổi troll' },
-  { cmd: ':untruonggiang', usage: ':untruonggiang', desc: 'Thu hồi Khối Slime Trường Giang' },
-  { cmd: ':chips', usage: ':chips <số>', desc: 'Tự cấp thêm xu cờ bạc vào ví' },
-
-  // 5. Khôi phục & Reset
-  { cmd: ':reset', usage: ':reset', desc: 'Khôi phục mọi hiệu ứng troll & cơ thể về mặc định' },
-  { cmd: ':resetall', usage: ':resetall', desc: 'Khôi phục mọi hiệu ứng troll & cơ thể về mặc định' },
-  { cmd: ':clean', usage: ':clean', desc: 'Dọn sạch khối xây dựng và hiệu ứng' },
-  { cmd: ':resetchips', usage: ':resetchips', desc: 'Đặt lại số xu cờ bạc về 0' },
-  { cmd: ':clearhistory', usage: ':clearhistory', desc: 'Xóa hồi chiêu 10 phút của mã code' },
-  { cmd: ':clearmap', usage: ':clearmap', desc: 'Dọn dẹp thiệp và đồ trang trí trên sàn' },
-];
+// Admin 3D FX entities (spawnMobAttack..spawnTornado) and ADMIN_COMMAND_CATALOG
+// live in js/engine/AdminFX.js and js/engine/AdminCatalog.js.
 
 let selectedSuggestIndex = -1;
 let currentSuggestions = [];

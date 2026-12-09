@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { THEMES } from './themes.js';
 import { getThemeFeatures } from './maps.js?v=20261114seasonalphase2';
 import { instantiateReplacement } from './model-library.js?v=2026111217';
+import { InstancedSparkPool, buildInstancedBatchesFromGroups } from './engine/ObjectPool.js';
 import {
   buildProp,
   buildTree,
@@ -224,6 +225,7 @@ export class World {
     scene.add(this.dynamic);
     this.fxGroup = new THREE.Group();
     scene.add(this.fxGroup);
+    this.sparkPool = new InstancedSparkPool(this.fxGroup, { maxCount: 640, radius: 0.16 });
 
     this.decorObjs = new Map();
     this.cardObjs = new Map();
@@ -680,31 +682,52 @@ export class World {
       return col.set(th.wall).multiplyScalar(0.85 + ((x * 7 + y * 13) % 5) * 0.05);
     }, 41, 54, 'Dựng tường và công trình...');
 
-    for (let i = 0; i < cells.tree.length; i++) {
-      const [x, y] = cells.tree[i];
-      const t = buildTree(themeKey);
-      t.position.set(x * TILE, 0, y * TILE);
-      t.rotation.y = (x * 31 + y * 17) % 7;
-      this.group.add(t);
-      this.applyModelReplacement(themeKey, 'map_tree', t);
-      if ((i + 1) % 4 === 0 && i + 1 < cells.tree.length) {
-        await this.yieldMapBuild(54 + ((i + 1) / cells.tree.length) * 6, 'Đặt cây và cảnh quan...', themeKey);
+    if (themeKey === 'tet') {
+      // Tet replaces map_tree with custom design_model/kumquat.js
+      for (let i = 0; i < cells.tree.length; i++) {
+        const [x, y] = cells.tree[i];
+        const t = buildTree(themeKey);
+        t.position.set(x * TILE, 0, y * TILE);
+        t.rotation.y = (x * 31 + y * 17) % 7;
+        this.group.add(t);
+        this.applyModelReplacement(themeKey, 'map_tree', t);
+        if ((i + 1) % 4 === 0 && i + 1 < cells.tree.length) {
+          await this.yieldMapBuild(54 + ((i + 1) / cells.tree.length) * 6, 'Đặt cây và cảnh quan...', themeKey);
+        }
       }
+    } else if (cells.tree.length > 0) {
+      const treeGroups = [];
+      for (let i = 0; i < cells.tree.length; i++) {
+        const [x, y] = cells.tree[i];
+        const t = buildTree(themeKey);
+        t.position.set(x * TILE, 0, y * TILE);
+        t.rotation.y = (x * 31 + y * 17) % 7;
+        treeGroups.push(t);
+      }
+      this.group.add(buildInstancedBatchesFromGroups(treeGroups));
+      await this.yieldMapBuild(60, 'Đặt cây và cảnh quan...', themeKey);
     }
 
-    // Roof props on perimeter walls
+    // Roof props / lanterns on perimeter walls -> batched via InstancedMesh when static meshes
+    const staticRoofProps = [];
     for (let i = 0; i < cells.wall.length; i++) {
       const [x, y] = cells.wall[i];
       if ((x + y) % 5 === 0) {
         const p = buildProp(th.prop);
         p.position.set(x * TILE, WALL_H, y * TILE);
-        this.group.add(p);
-        this.applyModelReplacement(themeKey, 'roof_prop', p);
-      }
-      if ((i + 1) % 32 === 0 && i + 1 < cells.wall.length) {
-        await this.yieldMapBuild(60 + ((i + 1) / cells.wall.length) * 7, 'Hoàn thiện cảnh quan...', themeKey);
+        let hasSprite = false;
+        p.traverse(c => { if (c.isSprite) hasSprite = true; });
+        if (hasSprite) {
+          this.group.add(p);
+        } else {
+          staticRoofProps.push(p);
+        }
       }
     }
+    if (staticRoofProps.length > 0) {
+      this.group.add(buildInstancedBatchesFromGroups(staticRoofProps));
+    }
+    await this.yieldMapBuild(67, 'Hoàn thiện cảnh quan...', themeKey);
 
     // Ground plane beyond map
     const ground = new THREE.Mesh(
@@ -729,7 +752,8 @@ export class World {
     this.applyModelReplacement(themeKey, 'cinema_screen', this.screenObj);
     this.mediaBannerKey = '';
 
-    // 2. Seats (Single chairs, Couple sofas, Campfire logs)
+    // 2. Seats (Single chairs, Couple sofas, Campfire logs -> batch logs with InstancedMesh)
+    const logSeatGroups = [];
     for (let i = 0; i < this.features.seats.length; i++) {
       const s = this.features.seats[i];
       let mesh;
@@ -740,14 +764,21 @@ export class World {
         if (s.kind === 'single') mesh.scale.multiplyScalar(1.1);
         mesh.position.set(s.x * TILE, 0, s.y * TILE);
         if (s.kind !== 'log') mesh.rotation.y = 0; // faces North (-Z)
-        this.group.add(mesh);
         s.mesh = mesh;
-        const target = s.kind === 'single' ? 'single_chair' : s.kind === 'couple' ? 'couple_sofa' : 'log_seat';
-        this.applyModelReplacement(themeKey, target, mesh);
+        if (s.kind === 'log') {
+          logSeatGroups.push(mesh);
+        } else {
+          this.group.add(mesh);
+          const target = s.kind === 'single' ? 'single_chair' : 'couple_sofa';
+          this.applyModelReplacement(themeKey, target, mesh);
+        }
       }
       if ((i + 1) % 8 === 0 && i + 1 < this.features.seats.length) {
         await this.yieldMapBuild(68 + ((i + 1) / this.features.seats.length) * 8, 'Đặt ghế và điểm nghỉ...', themeKey);
       }
+    }
+    if (logSeatGroups.length > 0) {
+      this.group.add(buildInstancedBatchesFromGroups(logSeatGroups));
     }
 
     // 3. Hotspots & Theme Centerpieces
@@ -892,14 +923,15 @@ export class World {
       }
     }
 
-    // 4. Extra props (Random Snowmen, Rose Arch, Illusion Walls)
+    // 4. Extra props (Random Snowmen -> InstancedMesh batch, Rose Arch, Illusion Walls)
+    const snowmanGroups = [];
     for (let i = 0; i < this.features.extraProps.length; i++) {
       const ep = this.features.extraProps[i];
       if (ep.type === 'snowman') {
         const sm = buildSnowman(ep.variant);
         sm.position.set(ep.x * TILE, 0, ep.y * TILE);
         sm.rotation.y = ep.rot || 0;
-        addMapModel(ep.type, sm);
+        snowmanGroups.push(sm);
       } else if (ep.type === 'rose_arch') {
         const arch = buildRoseArch();
         arch.position.set(ep.x * TILE, 0, ep.y * TILE);
@@ -915,6 +947,9 @@ export class World {
       if ((i + 1) % 4 === 0 && i + 1 < this.features.extraProps.length) {
         await this.yieldMapBuild(92 + ((i + 1) / this.features.extraProps.length) * 4, 'Hoàn thiện chi tiết...', themeKey);
       }
+    }
+    if (snowmanGroups.length > 0) {
+      this.group.add(buildInstancedBatchesFromGroups(snowmanGroups));
     }
 
     // 5. Flying Vampire NPC in Halloween
@@ -1076,45 +1111,37 @@ export class World {
     const colors = ['#ff2a2a', '#ffd166', '#ff9f1c'];
     for (let i = 0; i < 26; i++) {
       const col = colors[i % colors.length];
-      const spark = new THREE.Mesh(G.box(), mat(col, { emissive: col, emissiveIntensity: 2.2 }));
-      spark.scale.setScalar(0.11);
-      spark.position.set(bx + (Math.random() - 0.5) * 0.8, 1.05, bz + (Math.random() - 0.5) * 0.8);
-      this.fxGroup.add(spark);
       const a = Math.random() * Math.PI * 2;
       const sp = 1.5 + Math.random() * 3.5;
-      this.fireworks.push({
-        kind: 'spark',
-        mesh: spark,
+      this.sparkPool.spawn({
+        x: bx + (Math.random() - 0.5) * 0.8,
+        y: 1.05,
+        z: bz + (Math.random() - 0.5) * 0.8,
         vx: Math.cos(a) * sp,
         vy: 2.5 + Math.random() * 4.0,
         vz: Math.sin(a) * sp,
-        age: 0,
-        maxAge: 0.55 + Math.random() * 0.4,
+        color: col,
+        scale: 0.72,
+        maxLife: 0.55 + Math.random() * 0.4,
+        gravity: -9.8,
       });
     }
   }
 
   explodeRocket(x, y, z, color, shape = 'classic') {
-    const m = mat(color, { emissive: color, emissiveIntensity: 2.6 });
     const flash = new THREE.PointLight(color, 12, 38);
     flash.position.set(x, y, z);
     this.fxGroup.add(flash);
     setTimeout(() => this.fxGroup.remove(flash), 600);
 
     const makeSpark = (vx, vy, vz, maxAge = 1.3, gravMod = 1.0, scale = 0.22) => {
-      const p = new THREE.Mesh(G.sph(), m);
-      p.scale.setScalar(scale);
-      p.position.set(x, y, z);
-      this.fxGroup.add(p);
-      this.fireworks.push({
-        kind: 'spark',
-        mesh: p,
-        vx,
-        vy,
-        vz,
-        age: 0,
-        maxAge,
-        gravMod,
+      this.sparkPool.spawn({
+        x, y, z,
+        vx, vy, vz,
+        color,
+        scale: scale * 4.8,
+        maxLife: maxAge,
+        gravity: -9.8 * gravMod,
       });
     };
 
@@ -1358,7 +1385,8 @@ export class World {
       }
     }
 
-    // 6. Fireworks Rockets & Burst Sparks
+    // 6. Fireworks Rockets & Pooled Burst Sparks
+    this.sparkPool?.update(dt);
     for (let i = this.fireworks.length - 1; i >= 0; i--) {
       const fw = this.fireworks[i];
       fw.age += dt;
@@ -1485,13 +1513,11 @@ export class World {
 
   addBuilderBlock(block) {
     if (this.builderBlocks.has(block.id)) return;
-    const boxGeo = new THREE.BoxGeometry(block.sx || 1.0, block.sy || 1.0, block.sz || 1.0);
-    const boxMat = new THREE.MeshStandardMaterial({
-      color: block.color || 0xfacc15,
-      roughness: 0.35,
-      metalness: 0.1,
-    });
-    const mesh = new THREE.Mesh(boxGeo, boxMat);
+    const mesh = new THREE.Mesh(
+      G.box(),
+      mat(block.color || '#facc15', { roughness: 0.35, metalness: 0.1 })
+    );
+    mesh.scale.set(block.sx || 1.0, block.sy || 1.0, block.sz || 1.0);
     mesh.position.set(block.x, block.y, block.z);
     mesh.castShadow = mesh.receiveShadow = true;
     mesh.userData = { blockId: block.id, isBuilderBlock: true };
