@@ -825,12 +825,11 @@ seasonalActivities = new SeasonalActivities({
   },
 });
 
+initGameSplashScreen();
 initAudio();
 initCasino(world, toast, emitOp, () => me, () => peers, () => net?.selfId, logChat);
-initMobileControls();
 setupBuilderToolsInteraction();
 setupAdminCommandAutocomplete();
-initGameSplashScreen();
 
 function initGameSplashScreen() {
   const splash = $('gameSplashScreen');
@@ -963,6 +962,7 @@ function initMobileControls() {
   inputManager.bindDualStickControls();
   inputManager.syncMobileVisibility(false);
 }
+initMobileControls();
 function resize() {
   if (!renderer || !camera) return;
   const w = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
