@@ -19,6 +19,42 @@ const SKIRT_GEOMETRIES = {
 };
 SKIRT_GEOMETRIES.flared.userData = { shared: true };
 SKIRT_GEOMETRIES.party.userData = { shared: true };
+
+let _blobShadowGeo = null;
+let _blobShadowTex = null;
+function createBlobShadowMesh() {
+  if (!_blobShadowGeo) {
+    _blobShadowGeo = new THREE.PlaneGeometry(1.12, 1.12);
+    _blobShadowGeo.rotateX(-Math.PI / 2);
+    _blobShadowGeo.userData = { shared: true };
+  }
+  if (!_blobShadowTex && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const g = ctx.createRadialGradient(32, 32, 4, 32, 32, 30);
+      g.addColorStop(0, 'rgba(2, 6, 23, 0.56)');
+      g.addColorStop(0.55, 'rgba(2, 6, 23, 0.28)');
+      g.addColorStop(1, 'rgba(2, 6, 23, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 64, 64);
+    }
+    _blobShadowTex = new THREE.CanvasTexture(c);
+    _blobShadowTex.userData = { shared: true };
+  }
+  const m = new THREE.MeshBasicMaterial({
+    map: _blobShadowTex,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+  });
+  const mesh = new THREE.Mesh(_blobShadowGeo, m);
+  mesh.position.set(0, 0.035, 0);
+  mesh.renderOrder = 1;
+  return mesh;
+}
 export const loadCharacter = async () => true;
 
 function clothingMapMaterial(key, map, roughness) {
@@ -705,6 +741,12 @@ export class Avatar {
     this.setName(name);
     this.bubbleEl = null;
     this.bubbleUntil = 0;
+    this.bubbleLines = [];
+    this.lastSayAt = 0;
+
+    // Grounded Contact Blob Shadow (visible even on Low graphics without shadow maps)
+    this.blobShadow = createBlobShadowMesh();
+    this.root.add(this.blobShadow);
   }
 
   buildHumanRig() {
@@ -1733,8 +1775,19 @@ export class Avatar {
   }
 
   say(text) {
-    const t = text.length > 70 ? text.slice(0, 67) + '…' : text;
-    this.bubbleUntil = performance.now() + 6500;
+    const clean = String(text ?? '').trim();
+    if (!clean) return;
+    const t = clean.length > 72 ? clean.slice(0, 69) + '…' : clean;
+    const now = performance.now();
+    if (!Array.isArray(this.bubbleLines)) this.bubbleLines = [];
+    if (this.bubbleEl && now - (this.lastSayAt || 0) <= 6000 && now < (this.bubbleUntil || 0)) {
+      this.bubbleLines.push(t);
+      if (this.bubbleLines.length > 3) this.bubbleLines.shift();
+    } else {
+      this.bubbleLines = [t];
+    }
+    this.lastSayAt = now;
+    this.bubbleUntil = now + 6800;
     if (!this.bubbleEl) {
       this.bubbleEl = document.createElement('div');
       this.bubbleEl.className = 'speech-bubble';
@@ -1742,7 +1795,18 @@ export class Avatar {
       this._bx = NaN;
       this._by = NaN;
     }
-    this.bubbleEl.textContent = t;
+    this.bubbleEl.classList.toggle('grouped', this.bubbleLines.length > 1);
+    this.bubbleEl.textContent = '';
+    if (this.bubbleLines.length === 1) {
+      this.bubbleEl.textContent = this.bubbleLines[0];
+    } else {
+      for (const line of this.bubbleLines) {
+        const row = document.createElement('div');
+        row.className = 'bubble-line';
+        row.textContent = line;
+        this.bubbleEl.appendChild(row);
+      }
+    }
     if (this._bubbleVis !== 'block') {
       this.bubbleEl.style.display = 'block';
       this._bubbleVis = 'block';
@@ -1754,6 +1818,8 @@ export class Avatar {
     if (performance.now() > this.bubbleUntil) {
       this.bubbleEl.remove();
       this.bubbleEl = null;
+      this.bubbleLines = [];
+      this.lastSayAt = 0;
       this._bubbleVis = '';
       return;
     }
@@ -2163,6 +2229,22 @@ export class Avatar {
         );
       }
       if (progress === 1) this.poseTransition = null;
+    }
+
+    // Contact Blob Shadow dynamically shrinks and fades as avatar jumps or flies
+    if (this.blobShadow) {
+      const groundH = Math.max(0, this.root.position.y || 0);
+      const visible = groundH < 4.2 && !this.sitting;
+      this.blobShadow.visible = visible;
+      if (visible) {
+        const heightNorm = Math.min(1, groundH / 3.2);
+        const s = 1.0 - heightNorm * 0.48;
+        this.blobShadow.position.y = -groundH + 0.025;
+        this.blobShadow.scale.set(s, s, 1);
+        if (this.blobShadow.material) {
+          this.blobShadow.material.opacity = 0.64 * (1 - heightNorm * 0.85);
+        }
+      }
     }
   }
 }

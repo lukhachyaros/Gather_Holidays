@@ -1,4 +1,6 @@
 // Shared YouTube player with No-Cookie Privacy Mode, Auto Ad-Guard Bypass, Queue auto-advance & anti-stall protection.
+import { setBgmDuck } from './audio.js';
+
 let player = null,
   ready = false,
   pending = null,
@@ -8,11 +10,17 @@ let player = null,
   stateChangeCb = null,
   userHidden = false,
   isMuted = false,
+  tvPlaying = false,
   lastAdBypassAt = 0,
   initStarted = false,
   ytContainerId = 'yt',
   apiScriptLoaded = false,
   webKey = '';
+
+function syncTvDucking() {
+  const active = !!(tvPlaying && !isMuted && !userHidden && current && (current.vid || current.url || current.kind === 'screen'));
+  setBgmDuck('tv', { active, gain: 0.24, cutoffHz: 900, rampSec: 0.45 });
+}
 
 export function parseYouTube(input) {
   if (!input) return null;
@@ -47,6 +55,8 @@ export function stopMedia() {
   pending = null;
   loadedKey = '';
   webKey = '';
+  tvPlaying = false;
+  syncTvDucking();
   try {
     player?.stopVideo?.();
   } catch {}
@@ -111,6 +121,7 @@ export function classifyMediaInput(input) {
 
 export function toggleVideoHidden() {
   userHidden = !userHidden;
+  syncTvDucking();
   return userHidden;
 }
 
@@ -124,6 +135,7 @@ export function toggleMute() {
     player.mute?.();
     isMuted = true;
   }
+  syncTvDucking();
   return isMuted;
 }
 
@@ -217,10 +229,16 @@ function create(id) {
         // Check if YouTube injected an ad video instead of the requested videoId
         checkAndBypassInjectedAd();
         if (e.data === S.ENDED) {
+          tvPlaying = false;
+          syncTvDucking();
           endedCb?.(current);
         } else if (e.data === S.PLAYING) {
+          tvPlaying = true;
+          syncTvDucking();
           stateChangeCb?.('PLAYING', player.getCurrentTime?.() || 0);
         } else if (e.data === S.PAUSED) {
+          tvPlaying = false;
+          syncTvDucking();
           stateChangeCb?.('PAUSED', player.getCurrentTime?.() || 0);
         } else if (e.data === S.CUED && current?.playing && current.kind !== 'web') {
           player.playVideo?.();
@@ -229,6 +247,8 @@ function create(id) {
       onError: (e) => {
         // Automatically hide YouTube surface and advance to next track on any embedding or playback error
         console.warn('YouTube Player error code:', e?.data);
+        tvPlaying = false;
+        syncTvDucking();
         try {
           player?.stopVideo?.();
         } catch {}
@@ -272,6 +292,8 @@ export function apply(media, force = false) {
     const w = webEl();
     if (w) w.src = 'about:blank';
     setSurface('screen');
+    tvPlaying = true;
+    syncTvDucking();
     return;
   }
 
@@ -297,6 +319,8 @@ export function apply(media, force = false) {
       webKey = key;
       w.src = media.url;
     }
+    tvPlaying = true;
+    syncTvDucking();
     return;
   }
   if (webKey) {
@@ -306,6 +330,8 @@ export function apply(media, force = false) {
   }
   if (!media || !media.vid) {
     loadedKey = '';
+    tvPlaying = false;
+    syncTvDucking();
     setSurface('none');
     try {
       player?.stopVideo?.();
@@ -367,6 +393,7 @@ export function apply(media, force = false) {
       if (st === -1 || st === 5) {
         player.mute?.();
         isMuted = true;
+        syncTvDucking();
         if (current.playing) player.playVideo?.();
       }
     }, 1200);
@@ -384,6 +411,7 @@ addEventListener(
         player.unMute?.();
         player.setVolume?.(90);
         isMuted = false;
+        syncTvDucking();
       } catch {}
     }
   },

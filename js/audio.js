@@ -14,16 +14,32 @@ export const BGM_TRACKS = {
 
 let audioCtx = null;
 let currentTheme = null;
-let bgmAudio = null;
+let bgmDecks = [null, null];
+let activeDeckIdx = 0;
+let bgmDeckWeights = [1, 0];
+let bgmCrossfadeRaf = 0;
+let bgmAudio = null; // Alias pointing to active deck for compatibility
 let jackpotAudio = null;
 let truongGiangCatchAudio = null;
-let bgmMuted = localStorage.getItem('gh_bgm_muted') === '1';
-let bgmVolume = parseFloat(localStorage.getItem('gh_bgm_vol') || '0.35');
+let bgmMuted = typeof localStorage !== 'undefined' && localStorage.getItem('gh_bgm_muted') === '1';
+let bgmVolume = typeof localStorage !== 'undefined' ? parseFloat(localStorage.getItem('gh_bgm_vol') || '0.35') : 0.35;
 let audioUnlocked = false;
+
+// Shared Web Audio adaptive bus (Low-pass filter + Duck gain + Master gain)
+let bgmLowpass = null;
+let bgmDuckGain = null;
 let bgmGain = null;
+const activeDucks = new Map(); // sourceId -> { gain, cutoffHz }
+let currentDuckGain = 1.0;
+let currentCutoffHz = 20000;
+
 let bgmFallbackTimer = null;
 let bgmFallbackTheme = null;
 let bgmFallbackNodes = [];
+
+// Vampire heartbeat bass state
+let vampireTension = 0;
+let heartbeatTimer = null;
 
 // Initialize Web Audio Context on user gesture
 export function getAudioContext() {
@@ -39,8 +55,174 @@ export function getAudioContext() {
   return audioCtx;
 }
 
+function ensureAdaptiveBus() {
+  const ctx = getAudioContext();
+  if (!ctx) return null;
+  if (!bgmLowpass) {
+    bgmLowpass = ctx.createBiquadFilter();
+    bgmLowpass.type = 'lowpass';
+    bgmLowpass.frequency.setValueAtTime(20000, ctx.currentTime);
+    bgmLowpass.Q.setValueAtTime(0.7, ctx.currentTime);
+
+    bgmDuckGain = ctx.createGain();
+    bgmDuckGain.gain.setValueAtTime(1.0, ctx.currentTime);
+
+    bgmGain = ctx.createGain();
+    bgmGain.gain.setValueAtTime(bgmMuted ? 0 : bgmVolume * 0.52, ctx.currentTime);
+
+    bgmLowpass.connect(bgmDuckGain);
+    bgmDuckGain.connect(bgmGain);
+    bgmGain.connect(ctx.destination);
+  }
+  return { ctx, lowpass: bgmLowpass, duckGain: bgmDuckGain, masterGain: bgmGain };
+}
+
+function isSameOriginUrl(url) {
+  if (!url || typeof location === 'undefined') return false;
+  if (!/^https?:\/\//i.test(url)) return true;
+  try {
+    return new URL(url, location.href).origin === location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function attachSameOriginDeckToBus(deck) {
+  if (!deck || deck._webAudioWired || !isSameOriginUrl(deck.src)) return;
+  const bus = ensureAdaptiveBus();
+  if (!bus) return;
+  try {
+    const srcNode = bus.ctx.createMediaElementSource(deck);
+    const deckGain = bus.ctx.createGain();
+    deckGain.gain.setValueAtTime(1.0, bus.ctx.currentTime);
+    srcNode.connect(deckGain);
+    deckGain.connect(bus.lowpass);
+    deck._srcNode = srcNode;
+    deck._deckGain = deckGain;
+    deck._webAudioWired = true;
+  } catch {
+    // Fallback cleanly to HTMLAudioElement.volume if media element cannot be routed
+  }
+}
+
+function applyDeckVolumes() {
+  const effectiveMaster = bgmMuted ? 0 : bgmVolume;
+  const ctx = audioCtx;
+  for (let i = 0; i < 2; i++) {
+    const deck = bgmDecks[i];
+    if (!deck) continue;
+    const w = Math.max(0, Math.min(1, bgmDeckWeights[i] || 0));
+    if (deck._webAudioWired && deck._deckGain && ctx) {
+      deck.volume = 1;
+      deck._deckGain.gain.setTargetAtTime(w * (effectiveMaster > 0 ? 1 / 0.52 : 0), ctx.currentTime, 0.05);
+    } else {
+      deck.volume = Math.max(0, Math.min(1, effectiveMaster * currentDuckGain * w));
+    }
+  }
+  if (bgmGain && ctx) {
+    bgmGain.gain.setTargetAtTime(bgmMuted ? 0 : bgmVolume * 0.52, ctx.currentTime, 0.06);
+  }
+}
+
+/**
+ * Adaptive Audio Ducking & Dynamic Low-Pass Filter:
+ * Multiple independent sources ('tv', 'voice', 'cinema', 'sfx_voice', 'modal')
+ * can request BGM ducking simultaneously; the strongest (lowest) gain and cutoff wins.
+ */
+export function setBgmDuck(sourceId, { active = false, gain = 0.28, cutoffHz = 950, rampSec = 0.35 } = {}) {
+  if (!sourceId) return;
+  if (active) {
+    activeDucks.set(sourceId, {
+      gain: Math.max(0.05, Math.min(1, Number(gain) || 0.28)),
+      cutoffHz: Math.max(280, Math.min(20000, Number(cutoffHz) || 950)),
+    });
+  } else {
+    activeDucks.delete(sourceId);
+  }
+
+  let targetGain = 1.0;
+  let targetCutoff = 20000;
+  for (const d of activeDucks.values()) {
+    if (d.gain < targetGain) targetGain = d.gain;
+    if (d.cutoffHz < targetCutoff) targetCutoff = d.cutoffHz;
+  }
+
+  currentDuckGain = targetGain;
+  currentCutoffHz = targetCutoff;
+
+  const bus = audioCtx ? ensureAdaptiveBus() : null;
+  if (bus) {
+    const t = bus.ctx.currentTime;
+    const tc = Math.max(0.04, rampSec * 0.4);
+    bus.duckGain.gain.setTargetAtTime(targetGain, t, tc);
+    bus.lowpass.frequency.setTargetAtTime(targetCutoff, t, tc);
+  }
+  applyDeckVolumes();
+}
+
+export function getAdaptiveAudioState() {
+  return {
+    duckGain: currentDuckGain,
+    cutoffHz: currentCutoffHz,
+    activeSources: Array.from(activeDucks.keys()),
+    vampireTension,
+  };
+}
+
+/**
+ * Dynamic Heartbeat Bass for Halloween Vampire proximity & hunt tension (0..1).
+ */
+export function setVampireTension(level = 0) {
+  vampireTension = Math.max(0, Math.min(1, Number(level) || 0));
+  if (vampireTension < 0.08 || bgmMuted) {
+    if (heartbeatTimer) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    return;
+  }
+  if (!heartbeatTimer && audioUnlocked) {
+    const scheduleBeat = () => {
+      if (vampireTension < 0.08 || bgmMuted) {
+        heartbeatTimer = null;
+        return;
+      }
+      playHeartbeatPulse(vampireTension);
+      // Tempo accelerates from 950ms (distant) down to 410ms (imminent strike)
+      const intervalMs = Math.round(950 - vampireTension * 540);
+      heartbeatTimer = setTimeout(scheduleBeat, intervalMs);
+    };
+    scheduleBeat();
+  }
+}
+
+function playHeartbeatPulse(intensity) {
+  const ctx = getAudioContext();
+  if (!ctx || bgmMuted) return;
+  const now = ctx.currentTime;
+  const vol = (0.08 + intensity * 0.22) * Math.max(0.35, bgmVolume + 0.35);
+
+  const thump = (offset, freqStart, gainMul) => {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freqStart, now + offset);
+    osc.frequency.exponentialRampToValueAtTime(34, now + offset + 0.14);
+    g.gain.setValueAtTime(0.0001, now + offset);
+    g.gain.linearRampToValueAtTime(vol * gainMul, now + offset + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.18);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(now + offset);
+    osc.stop(now + offset + 0.2);
+  };
+  // Classic lub-dub bass pulse
+  thump(0, 72 + intensity * 16, 1.0);
+  thump(0.18, 58 + intensity * 12, 0.72);
+}
+
 // ----------------------------------------------------------------------------
-// BGM PLAYBACK MANAGER
+// BGM PLAYBACK MANAGER (DUAL-DECK SMOOTH CROSSFADE + SYNTH FALLBACK)
 // ----------------------------------------------------------------------------
 function stopFallbackMusic() {
   if (bgmFallbackTimer) clearInterval(bgmFallbackTimer);
@@ -50,18 +232,14 @@ function stopFallbackMusic() {
   bgmFallbackNodes = [];
 }
 function ensureFallbackGain() {
-  const ctx = getAudioContext();
-  if (!ctx) return null;
-  if (!bgmGain) {
-    bgmGain = ctx.createGain();
-    bgmGain.connect(ctx.destination);
-  }
-  bgmGain.gain.setTargetAtTime(bgmMuted ? 0 : bgmVolume * 0.52, ctx.currentTime, 0.08);
-  return bgmGain;
+  const bus = ensureAdaptiveBus();
+  if (!bus) return null;
+  bus.masterGain.gain.setTargetAtTime(bgmMuted ? 0 : bgmVolume * 0.52, bus.ctx.currentTime, 0.08);
+  return bus.lowpass;
 }
 function playFallbackTone(frequency, duration = 0.46, level = 0.04) {
   const ctx = audioCtx;
-  if (!ctx || !bgmGain || bgmMuted) return;
+  if (!ctx || !bgmLowpass || bgmMuted) return;
   const now = ctx.currentTime;
   const oscillator = ctx.createOscillator();
   const envelope = ctx.createGain();
@@ -71,7 +249,7 @@ function playFallbackTone(frequency, duration = 0.46, level = 0.04) {
   envelope.gain.exponentialRampToValueAtTime(level, now + 0.035);
   envelope.gain.exponentialRampToValueAtTime(0.0001, now + duration);
   oscillator.connect(envelope);
-  envelope.connect(bgmGain);
+  envelope.connect(bgmLowpass);
   oscillator.onended = () => { bgmFallbackNodes = bgmFallbackNodes.filter(node => node !== oscillator); };
   bgmFallbackNodes.push(oscillator);
   oscillator.start(now);
@@ -103,31 +281,43 @@ function startFallbackMusic(themeKey) {
   playBeat();
   bgmFallbackTimer = setInterval(playBeat, 520);
 }
-function startBgmPlayback() {
-  if (!bgmAudio || !bgmAudio.src || bgmMuted) return;
+function startBgmPlayback(deck = bgmAudio) {
+  if (!deck || !deck.src || bgmMuted) return;
+  if (isSameOriginUrl(deck.src)) attachSameOriginDeckToBus(deck);
   try {
-    const playback = bgmAudio.play();
+    const playback = deck.play();
     if (playback && typeof playback.then === 'function') {
       playback.then(() => stopFallbackMusic()).catch(() => startFallbackMusic(currentTheme));
     }
   } catch { startFallbackMusic(currentTheme); }
 }
-export function initAudio() {
-  if (typeof window === 'undefined' || bgmAudio) return;
-  bgmAudio = new Audio();
-  // Avoid crossOrigin=anonymous: external MP3 hosts may not send CORS headers.
-  bgmAudio.loop = true;
-  bgmAudio.preload = 'auto';
-  bgmAudio.volume = bgmMuted ? 0 : bgmVolume;
-  bgmAudio.addEventListener('error', () => {
-    if (audioUnlocked && !bgmMuted && currentTheme) startFallbackMusic(currentTheme);
+
+function createDeck() {
+  const a = new Audio();
+  a.loop = true;
+  a.preload = 'auto';
+  a.volume = 0;
+  a.addEventListener('error', () => {
+    if (a === bgmAudio && audioUnlocked && !bgmMuted && currentTheme) startFallbackMusic(currentTheme);
   });
+  return a;
+}
+
+export function initAudio() {
+  if (typeof window === 'undefined' || bgmDecks[0]) return;
+  bgmDecks[0] = createDeck();
+  bgmDecks[1] = createDeck();
+  bgmAudio = bgmDecks[0];
+  bgmDeckWeights = [1, 0];
+  applyDeckVolumes();
+
   const unlock = () => {
     if (audioUnlocked) return;
     audioUnlocked = true;
-    getAudioContext();
-    if (!bgmMuted && bgmAudio?.src) startBgmPlayback();
+    ensureAdaptiveBus();
+    if (!bgmMuted && bgmAudio?.src) startBgmPlayback(bgmAudio);
     else if (!bgmMuted && currentTheme) startFallbackMusic(currentTheme);
+    if (vampireTension >= 0.08) setVampireTension(vampireTension);
     window.removeEventListener('pointerdown', unlock);
     window.removeEventListener('click', unlock);
     window.removeEventListener('keydown', unlock);
@@ -139,38 +329,90 @@ export function initAudio() {
   window.addEventListener('touchstart', unlock, { once: true });
   updateBgmButtonUI();
 }
-export function playBgm(themeKey) {
+
+export function playBgm(themeKey, { fadeMs = 1400 } = {}) {
   if (!themeKey || !BGM_TRACKS[themeKey]) return false;
-  if (!bgmAudio) initAudio();
-  if (!bgmAudio) return false;
+  if (!bgmDecks[0]) initAudio();
+  if (!bgmDecks[0]) return false;
+
   const targetUrl = BGM_TRACKS[themeKey];
-  const sameTrack = currentTheme === themeKey && bgmAudio.src.endsWith(targetUrl);
+  const currentDeck = bgmDecks[activeDeckIdx];
+  const sameTrack = currentTheme === themeKey && currentDeck?.src?.endsWith(targetUrl);
   currentTheme = themeKey;
-  stopFallbackMusic();
-  if (!sameTrack) {
-    bgmAudio.pause();
-    bgmAudio.src = targetUrl;
-    bgmAudio.load();
+
+  if (sameTrack) {
+    applyDeckVolumes();
+    if (!bgmMuted && audioUnlocked && currentDeck.paused) startBgmPlayback(currentDeck);
+    return true;
   }
-  bgmAudio.volume = bgmMuted ? 0 : bgmVolume;
-  if (!bgmMuted && audioUnlocked) startBgmPlayback();
+
+  stopFallbackMusic();
+  if (bgmCrossfadeRaf) {
+    cancelAnimationFrame(bgmCrossfadeRaf);
+    bgmCrossfadeRaf = 0;
+  }
+
+  const prevIdx = activeDeckIdx;
+  const nextIdx = 1 - activeDeckIdx;
+  const outgoing = bgmDecks[prevIdx];
+  const incoming = bgmDecks[nextIdx];
+  const hasOutgoing = !!(outgoing && outgoing.src && !outgoing.paused && !bgmMuted);
+
+  activeDeckIdx = nextIdx;
+  bgmAudio = incoming;
+  incoming.pause();
+  incoming.src = targetUrl;
+  incoming.load();
+
+  if (!hasOutgoing || fadeMs <= 0) {
+    if (outgoing) outgoing.pause();
+    bgmDeckWeights[prevIdx] = 0;
+    bgmDeckWeights[nextIdx] = 1;
+    applyDeckVolumes();
+    if (!bgmMuted && audioUnlocked) startBgmPlayback(incoming);
+    return true;
+  }
+
+  // Smooth equal-power crossfade between outgoing plaza/casino deck and incoming track
+  bgmDeckWeights[nextIdx] = 0;
+  applyDeckVolumes();
+  if (!bgmMuted && audioUnlocked) startBgmPlayback(incoming);
+
+  const startTs = performance.now();
+  const startOutW = bgmDeckWeights[prevIdx] || 1;
+  const stepCrossfade = (now) => {
+    const t = Math.min(1, (now - startTs) / fadeMs);
+    bgmDeckWeights[prevIdx] = startOutW * Math.cos(t * Math.PI * 0.5);
+    bgmDeckWeights[nextIdx] = Math.sin(t * Math.PI * 0.5);
+    applyDeckVolumes();
+    if (t < 1) {
+      bgmCrossfadeRaf = requestAnimationFrame(stepCrossfade);
+    } else {
+      bgmCrossfadeRaf = 0;
+      bgmDeckWeights[prevIdx] = 0;
+      bgmDeckWeights[nextIdx] = 1;
+      applyDeckVolumes();
+      try { outgoing.pause(); } catch {}
+    }
+  };
+  bgmCrossfadeRaf = requestAnimationFrame(stepCrossfade);
   return true;
 }
 
 export function toggleBgm() {
-  if (!bgmAudio) initAudio();
+  if (!bgmDecks[0]) initAudio();
   bgmMuted = !bgmMuted;
-  localStorage.setItem('gh_bgm_muted', bgmMuted ? '1' : '0');
+  try { localStorage.setItem('gh_bgm_muted', bgmMuted ? '1' : '0'); } catch {}
   if (bgmMuted) {
-    if (bgmAudio) bgmAudio.volume = 0;
-    if (bgmGain && audioCtx) bgmGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.04);
+    applyDeckVolumes();
     stopFallbackMusic();
+    setVampireTension(0);
   } else {
     audioUnlocked = true;
-    getAudioContext();
+    ensureAdaptiveBus();
+    applyDeckVolumes();
     if (bgmAudio?.src) {
-      bgmAudio.volume = bgmVolume;
-      startBgmPlayback();
+      startBgmPlayback(bgmAudio);
     } else if (currentTheme) startFallbackMusic(currentTheme);
   }
   updateBgmButtonUI();
@@ -179,11 +421,8 @@ export function toggleBgm() {
 
 export function setBgmVolume(val) {
   bgmVolume = Math.max(0, Math.min(1, Number(val) || 0));
-  localStorage.setItem('gh_bgm_vol', bgmVolume.toFixed(2));
-  if (!bgmMuted && bgmAudio) bgmAudio.volume = bgmVolume;
-  if (bgmGain && audioCtx) {
-    bgmGain.gain.setTargetAtTime(bgmMuted ? 0 : bgmVolume * 0.52, audioCtx.currentTime, 0.08);
-  }
+  try { localStorage.setItem('gh_bgm_vol', bgmVolume.toFixed(2)); } catch {}
+  applyDeckVolumes();
 }
 
 export function isBgmMuted() {

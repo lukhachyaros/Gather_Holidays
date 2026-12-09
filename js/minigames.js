@@ -6,7 +6,7 @@
 // ============================================================================
 
 import * as THREE from 'three';
-import { playSfx } from './audio.js';
+import { playSfx, setVampireTension } from './audio.js';
 import { buildAerialRing } from './props.js';
 import { createDragon } from './dragon.js';
 import { HALLOWEEN_LANTERN_PARRY, isHalloweenLanternParryWindowOpen } from './minigame-rules.js';
@@ -260,8 +260,29 @@ export class MinigameManager {
     };
     this.sparkPool = new InstancedSparkPool(this.group, { maxCount: 256, radius: 0.1 });
 
+    // Impact feel callback (Hit-stop + Screen Shake wired to EngineLoop)
+    this.onImpactJuice = null;
+
     // Build the 3D Safe Zone visual barrier
     this.buildSafeZoneField();
+  }
+
+  setJuiceHandler(fn) {
+    this.onImpactJuice = typeof fn === 'function' ? fn : null;
+  }
+
+  triggerJuice(opts = {}) {
+    if (this.onImpactJuice) {
+      try {
+        this.onImpactJuice(opts);
+        return;
+      } catch {}
+    }
+    const loop = typeof window !== 'undefined' ? window.__gh_engineLoop : null;
+    if (loop) {
+      if (opts.hitStopMs) loop.triggerHitStop?.(opts.hitStopMs);
+      if (opts.shakeIntensity) loop.triggerScreenShake?.(opts.shakeIntensity, opts.shakeMs || 180);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -318,12 +339,16 @@ export class MinigameManager {
 
     if (this.theme === 'halloween') {
       this.nextVampireCheck = performance.now() + 8000;
-    } else if (this.theme === 'tet') {
-      this.spawnGoldenDragon();
+    } else {
+      setVampireTension(0);
+      if (this.theme === 'tet') {
+        this.spawnGoldenDragon();
+      }
     }
   }
 
   clearAll() {
+    setVampireTension(0);
     for (const p of this.projectiles) {
       if (p.mesh) {
         const pool = this.projectilePools?.[p.type];
@@ -695,6 +720,19 @@ export class MinigameManager {
       const dmg = 34;
       this.hp = Math.max(0, this.hp - dmg);
       this.updateHpUI();
+      this.triggerJuice({ hitStopMs: 30, shakeIntensity: 0.16, shakeMs: 180 });
+      this.sparkPool?.burst(
+        { x: myX, y: myY + 0.2, z: myZ },
+        {
+          count: 14,
+          colors: type === 'cupid' ? [0xff44aa, 0xffd1dc, 0xffffff] : [0xe0f2fe, 0x38bdf8, 0xffffff],
+          speedMin: 2.5,
+          speedMax: 6.5,
+          upBias: 1.4,
+          maxLife: 0.45,
+          scale: 0.85,
+        }
+      );
 
       if (type === 'snowball') {
         playSfx('snow_hit', 'christmas');
@@ -709,6 +747,7 @@ export class MinigameManager {
 
       if (this.hp <= 0 && !this.isDead) {
         this.isDead = true;
+        this.triggerJuice({ hitStopMs: 45, shakeIntensity: 0.28, shakeMs: 280 });
         this.toast(`💥 BẠN ĐÃ BỊ HẠ GỤC BỞI ${data.fromName}! Đang hồi sinh sau 3s…`);
         me.av?.playEmote('scared');
 
@@ -741,6 +780,14 @@ export class MinigameManager {
   triggerSpectacularFireworks(x, y, z, byName) {
     playSfx('firework_rocket', 'tet');
     playSfx('firecracker', 'tet');
+
+    const me = this.getMe();
+    if (me) {
+      const dist = Math.hypot(x - me.x * TILE, z - me.y * TILE);
+      if (dist < 18) {
+        this.triggerJuice({ shakeIntensity: Math.max(0.05, 0.14 * (1 - dist / 18)), shakeMs: 170 });
+      }
+    }
 
     // Dynamic Flash Light illuminates map for 0.4s
     const flash = new THREE.PointLight(0xffd700, 4.5, 26);
@@ -1016,18 +1063,26 @@ export class MinigameManager {
   // HALLOWEEN: VAMPIRE AUTONOMOUS HUNTING & DYNAMIC SANCTUARY ESCAPE
   // --------------------------------------------------------------------------
   updateVampireAI(now, dt) {
-    if (this.theme !== 'halloween') return;
+    if (this.theme !== 'halloween') {
+      setVampireTension(0);
+      return;
+    }
 
     const me = this.getMe();
-    if (!me) return;
+    if (!me) {
+      setVampireTension(0);
+      return;
+    }
+
+    const inSafeNow = isInSafeZone(me.x, me.y) || !!me.seatSlot;
 
     // Check if player enters Safe Zone while being hunted -> INSTANT SANCTUARY ESCAPE!
     if (this.vampireHunt) {
-      const inSafe = isInSafeZone(me.x, me.y) || !!me.seatSlot;
-      if (inSafe) {
+      if (inSafeNow) {
         // Escaped safely into TV Seating sanctuary!
         if (this.vampireHunt.circleMesh) this.group.remove(this.vampireHunt.circleMesh);
         this.vampireHunt = null;
+        setVampireTension(0);
         playSfx('xmas_bell', 'halloween');
         this.toast('🛡️ BẠN ĐÃ KỊP TRÚ ẨN VÀO VÙNG AN TOÀN! Bá Tước Ma Cà Rồng phải bay lui!');
         if (this.floaters) this.floaters.push({ e: '🛡️ Trú Ẩn An Toàn!', who: 'me', t: Date.now() });
@@ -1039,8 +1094,7 @@ export class MinigameManager {
     if (!this.vampireHunt && now > this.nextVampireCheck) {
       this.nextVampireCheck = now + 16000 + Math.random() * 7000;
 
-      const inSafe = isInSafeZone(me.x, me.y) || !!me.seatSlot;
-      if (!inSafe) {
+      if (!inSafeNow) {
         // Target player outside Safe Zone!
         const circleMesh = new THREE.Mesh(this.geos.circleRing, this.mats.redRing);
         circleMesh.position.set(me.x * TILE, 0.08, me.y * TILE);
@@ -1060,10 +1114,12 @@ export class MinigameManager {
       }
     }
 
-    // Active Hunt warning & strike
+    // Active Hunt warning & strike + Adaptive Heartbeat Bass tension
     if (this.vampireHunt) {
       const vh = this.vampireHunt;
       const elapsed = now - vh.startTime;
+      const progress = Math.max(0, Math.min(1, elapsed / Math.max(1, vh.warnDuration)));
+      setVampireTension(0.42 + progress * 0.58);
 
       if (vh.circleMesh) {
         const pulse = 1.0 + Math.sin(now * 0.015) * 0.18;
@@ -1083,7 +1139,17 @@ export class MinigameManager {
         }
 
         this.vampireHunt = null;
+        setVampireTension(0);
       }
+    } else if (!inSafeNow && !this.isBeingJumpscared) {
+      const timeToHunt = this.nextVampireCheck - now;
+      if (timeToHunt > 0 && timeToHunt < 5000) {
+        setVampireTension(0.12 + (1 - timeToHunt / 5000) * 0.22);
+      } else {
+        setVampireTension(0);
+      }
+    } else {
+      setVampireTension(0);
     }
   }
 
@@ -1092,6 +1158,7 @@ export class MinigameManager {
     if (!me || this.isBeingJumpscared) return;
 
     this.isBeingJumpscared = true;
+    this.triggerJuice({ hitStopMs: 40, shakeIntensity: 0.34, shakeMs: 420 });
     playSfx('spooky_laugh', 'halloween');
     playSfx('ghost_boo', 'halloween');
 
@@ -1357,7 +1424,15 @@ export class MinigameManager {
         const playerName = String(op.fromName || 'Người chơi').replace(/[<>\u0000-\u001f]/g, '').slice(0, 24) || 'Người chơi';
         if (this.vampireHunt?.circleMesh) this.group.remove(this.vampireHunt.circleMesh);
         this.vampireHunt = null;
+        setVampireTension(0);
         this.nextVampireCheck = Math.max(this.nextVampireCheck, performance.now() + HALLOWEEN_LANTERN_PARRY.roomGraceMs);
+        this.triggerJuice({ hitStopMs: 35, shakeIntensity: 0.14, shakeMs: 210 });
+        if (me) {
+          this.sparkPool?.burst(
+            { x: me.x * TILE, y: (me.h || 0) + 1.4, z: me.y * TILE },
+            { count: 24, colors: [0xfde047, 0xf97316, 0xffffff], speedMin: 3, speedMax: 8, upBias: 2.2, maxLife: 0.65, scale: 1.0 }
+          );
+        }
 
         const score = this.scores.get(playerName) || { name: playerName, score: 0 };
         score.score += 1;

@@ -38,6 +38,7 @@ import {
   playBgm,
   toggleBgm,
   setBgmVolume,
+  setBgmDuck,
   playSfx,
   isBgmMuted,
   getBgmVolume,
@@ -593,9 +594,30 @@ try {
   world.setGraphicsQuality(initialGraphicsProfile);
   updateGraphicsQualityHint();
   minigames = new MinigameManager(scene, camera, () => me, () => peers, emitOp, toast, floaters);
+  minigames.setJuiceHandler(({ hitStopMs = 0, shakeIntensity = 0, shakeMs = 180 } = {}) => {
+    if (hitStopMs > 0) engineLoop.triggerHitStop(hitStopMs);
+    if (shakeIntensity > 0) engineLoop.triggerScreenShake(shakeIntensity, shakeMs);
+  });
   studioStage = new StudioStage(renderer);
   registerSharedStudioRenderer(studioStage.createBridge());
   webglReady = true;
+
+  // Boot a silent Live 3D Flythrough plaza behind the translucent Lobby immediately
+  try {
+    world.sync(
+      {
+        theme: 'christmas',
+        map: buildThemeMap('christmas'),
+        decor: [],
+        cards: [],
+        treeOrnaments: [],
+        seasonalEvents: {},
+      },
+      'lobby-preview'
+    );
+  } catch (previewErr) {
+    console.warn('Lobby 3D preview boot skipped:', previewErr);
+  }
 
   gameCanvas?.addEventListener('webglcontextlost', (e) => {
     e.preventDefault();
@@ -746,7 +768,7 @@ function updateMapLoadingScreen({ active, progress = 0, message = '', themeKey, 
     }
     return;
   }
-  if (!active) {
+  if (!active || (!me?.started && !error)) {
     screen.classList.add('hidden');
     screen.classList.remove('error');
     if (retry) retry.classList.add('hidden');
@@ -1240,6 +1262,23 @@ $('btnCancelPass').onclick = () => {
   }
 };
 
+// 1-Touch Quick Join button in Live 3D Lobby
+const btnQuickJoinNow = $('btnQuickJoinNow');
+if (btnQuickJoinNow) {
+  btnQuickJoinNow.onclick = () => {
+    const livePublic = (lobby ? lobby.getRooms() : [])
+      .filter(r => !r.hasPassword && (r.count || 0) > 0)
+      .sort((a, b) => (b.count || 0) - (a.count || 0));
+    const target = livePublic[0] || OFFICIAL_ROOMS[0];
+    joinRoomConfig({
+      id: target.id,
+      title: target.title || target.id,
+      theme: target.theme || 'christmas',
+      passHash: '',
+    });
+  };
+}
+
 // Create New Room button in right column of Lobby
 $('btnJoin').onclick = () => {
   const rawTitle = $('inRoomTitle').value.trim();
@@ -1258,6 +1297,8 @@ function leaveCurrentRoom() {
   inputManager.syncMobileVisibility(false);
   hudManager.clearRadar();
   hudManager.updateDiegeticPrompt({ visible: false });
+  setBgmDuck('voice', { active: false });
+  setBgmDuck('tv', { active: false });
   if (!net) return;
   const oldRoom = roomName;
   const wasAlone = peers.size === 0;
@@ -5472,9 +5513,19 @@ function renderFrame(dt, alpha, now, shakeOffset) {
     networkSync.updatePeers(peers, me, dt, camera, { lerpAngleFn: lerpAngle, TILE });
 
     updateFloaters();
-    if (rtc && me && now - lastRtcCheck > 120) {
+    if (me && now - lastRtcCheck > 120) {
       lastRtcCheck = now;
-      rtc.updatePeerDistances(me, peers);
+      if (rtc) rtc.updatePeerDistances(me, peers);
+      let voiceActive = !!$('btnMic')?.classList.contains('speaking');
+      if (!voiceActive) {
+        for (const p of peers.values()) {
+          if (p.av?.speakingBadge?.visible && Math.hypot((p.x || 0) - me.x, (p.y || 0) - me.y) <= 18) {
+            voiceActive = true;
+            break;
+          }
+        }
+      }
+      setBgmDuck('voice', { active: voiceActive, gain: 0.32, cutoffHz: 1150, rampSec: 0.35 });
     }
     if (now - lastWorldSync > 180) {
       lastWorldSync = now;

@@ -83,6 +83,14 @@
       <span id="graphicsQualityHint" class="hint">Chỉ giảm hiệu ứng hình ảnh; không ảnh hưởng lối chơi. Lựa chọn được lưu trên thiết bị này.</span>
     </div>
 
+    <div class="lobby-quick-bar">
+      <div class="lobby-quick-copy">
+        <span class="live-world-pill">🌐 LIVE 3D WORLD</span>
+        <span>Vào nhanh quảng trường đông vui nhất chỉ với 1 chạm — không cần điền form.</span>
+      </div>
+      <button id="btnQuickJoinNow" class="primary quick-join-btn" type="button">⚡ Vào Chơi Ngay (1 Chạm)</button>
+    </div>
+
     <!-- Direct Invite Link Banner (Shown when opening a shared #room=... URL) -->
     <div id="inviteBanner" class="invite-banner hidden">
       <div class="invite-info">
@@ -1229,13 +1237,14 @@
   </div>
 </div>
 
-<!-- Mobile On-Screen Virtual Controls -->
+<!-- Mobile On-Screen Virtual Controls (Dual-Stick: Left Move + Right Camera Look) -->
 <div id="mobileControls" class="mobile-controls hidden">
   <div id="joystickZone" class="joystick-zone">
     <div id="joystickBase" class="joystick-base">
       <div id="joystickThumb" class="joystick-thumb"></div>
     </div>
   </div>
+  <div id="mobileLookPad" class="mobile-look-pad" aria-hidden="true"></div>
   <div class="mobile-actions">
     <button id="btnMobileJump" class="mobile-btn jump-btn" title="Nhảy">🦘</button>
     <button id="btnMobileInteract" class="mobile-btn interact-btn" title="Tương tác [E]">✋</button>
