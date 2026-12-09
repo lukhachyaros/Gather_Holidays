@@ -417,10 +417,13 @@ export function createDragon(options = {}) {
   const fins = new THREE.InstancedMesh(bladeGeo, finMat, finCount);
   fins.frustumCulled = false;
   {
-    const yellows = [0xf6c41a, 0xffd23c, 0xf2b705, 0xffdc55];
+    const baseFin = new THREE.Color(finHex);
+    const goldMix = new THREE.Color(cSideHex);
     const col = new THREE.Color();
     for (let i = 0; i < finCount; i++) {
-      fins.setColorAt(i, col.setHex(yellows[Math.floor(rand() * yellows.length)]));
+      const mix = 0.25 + rand() * 0.55;
+      col.copy(baseFin).lerp(goldMix, mix);
+      fins.setColorAt(i, col);
     }
     fins.instanceColor.needsUpdate = true;
   }
@@ -717,7 +720,7 @@ export function createDragon(options = {}) {
 
   function updateLegs(t, dt) {
     for (const leg of legs) {
-      frameAt(leg.s, t, P, T, S, U);
+      frameAt(leg.s, t, P, T, S, U, moveIntensity);
       const r = profileRadius(leg.s);
       _H.copy(P).addScaledVector(S, leg.side * r * 0.8).addScaledVector(U, -r * 0.3);
       _rest.copy(P)
@@ -729,7 +732,10 @@ export function createDragon(options = {}) {
         leg.pos.copy(_rest);
         leg.init = true;
       }
-      if (!leg.stepping) {
+      if (moveIntensity < 0.08) {
+        leg.stepping = false;
+        leg.pos.lerp(_rest, Math.min(1, dt * 8));
+      } else if (!leg.stepping) {
         const dx = leg.pos.x - _rest.x;
         const dz = leg.pos.z - _rest.z;
         if (dx * dx + dz * dz > STEP_DIST_SQ) {
@@ -742,7 +748,7 @@ export function createDragon(options = {}) {
       if (leg.stepping) {
         leg.k = Math.min(leg.k + dt / STEP_TIME, 1);
         leg.pos.lerpVectors(leg.from, leg.to, leg.k);
-        leg.pos.addScaledVector(U, Math.sin(leg.k * Math.PI) * STEP_LIFT);
+        leg.pos.addScaledVector(U, Math.sin(leg.k * Math.PI) * STEP_LIFT * Math.max(0.2, moveIntensity));
         if (leg.k >= 1) leg.stepping = false;
       }
 
@@ -881,5 +887,10 @@ export function createDragon(options = {}) {
   mountPoint.position.set(0, 0.45, -0.6);
   head.add(mountPoint);
 
-  return { group, update, dispose, head, pearl, mountPoint };
+  const passengerMountPoint = new THREE.Object3D();
+  passengerMountPoint.name = 'DragonPassengerMountPoint';
+  passengerMountPoint.position.set(0, 0.52, -1.65);
+  head.add(passengerMountPoint);
+
+  return { group, update, dispose, head, pearl, mountPoint, passengerMountPoint };
 }

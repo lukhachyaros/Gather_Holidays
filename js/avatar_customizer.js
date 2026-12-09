@@ -9,8 +9,21 @@
 
 import * as THREE from 'three';
 import { Avatar } from './avatar.js?v=20261114avatarfit1';
+import {
+  AVATAR_CUSTOM_STORAGE_KEY,
+  AVATAR_PRESET_SLOTS,
+  STUDIO_EMOTE_LIST,
+  loadPresetStore,
+  savePresetSlot,
+  selectPresetSlot,
+} from './avatar-presets.js';
 
-export const AVATAR_CUSTOM_STORAGE_KEY = 'gh_avatar_customization';
+export { AVATAR_CUSTOM_STORAGE_KEY, AVATAR_PRESET_SLOTS, STUDIO_EMOTE_LIST };
+
+let studioShopBridge = null;
+export function registerStudioShopBridge(bridge) {
+  studioShopBridge = bridge || null;
+}
 
 // Default Customization Configuration
 export function getDefaultCustomization() {
@@ -48,25 +61,18 @@ export function getDefaultCustomization() {
 
 export function loadAvatarCustomization() {
   try {
-    const raw = localStorage.getItem(AVATAR_CUSTOM_STORAGE_KEY);
-    if (!raw) return getDefaultCustomization();
-    const parsed = JSON.parse(raw);
-    return {
-      ...getDefaultCustomization(),
-      ...parsed,
-      skin: { ...getDefaultCustomization().skin, ...(parsed.skin || {}) },
-      layeredClothing: { ...getDefaultCustomization().layeredClothing, ...(parsed.layeredClothing || {}) },
-      classicClothing: { ...getDefaultCustomization().classicClothing, ...(parsed.classicClothing || {}) },
-    };
+    const store = loadPresetStore(getDefaultCustomization);
+    return store.slots[store.activeSlot] || getDefaultCustomization();
   } catch (e) {
     console.warn('Failed to parse avatar customization, using default', e);
     return getDefaultCustomization();
   }
 }
 
-export function saveAvatarCustomization(cfg) {
+export function saveAvatarCustomization(cfg, slotId = null) {
   try {
-    localStorage.setItem(AVATAR_CUSTOM_STORAGE_KEY, JSON.stringify(cfg));
+    const store = loadPresetStore(getDefaultCustomization);
+    savePresetSlot(slotId || store.activeSlot || 'custom', cfg, getDefaultCustomization);
   } catch (e) {
     console.warn(e);
   }
@@ -1167,6 +1173,10 @@ function fitPreviewCamera() {
 let workingConfig = null;
 let currentTab = 'body';
 let currentSkinSubpart = 'head';
+let currentPresetSlot = 'custom';
+let currentStudioLighting = 'night';
+let currentStudioAutoRotate = false;
+let currentStudioEmote = 'idle';
 let studioSaveCallback = null;
 
 export function isAvatarStudioOpen() {
@@ -1174,8 +1184,76 @@ export function isAvatarStudioOpen() {
   return !!modal && !modal.classList.contains('hidden');
 }
 
+function renderStudioStageWidgets() {
+  const presetBar = document.getElementById('avatarPresetBar');
+  if (presetBar) {
+    presetBar.innerHTML = '';
+    AVATAR_PRESET_SLOTS.forEach((slot) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `studio-preset-chip ${currentPresetSlot === slot.id ? 'active' : ''}`;
+      btn.textContent = `${slot.icon} ${slot.label}`;
+      btn.title = `Chuyển sang bộ đồ ${slot.label} (lưu tự động theo mùa)`;
+      btn.onclick = () => {
+        savePresetSlot(currentPresetSlot, workingConfig, getDefaultCustomization);
+        const sel = selectPresetSlot(slot.id, getDefaultCustomization);
+        currentPresetSlot = sel.activeSlot;
+        workingConfig = JSON.parse(JSON.stringify(sel.config));
+        updatePreviewAvatar(workingConfig);
+        renderStudioStageWidgets();
+        renderStudioContent();
+      };
+      presetBar.appendChild(btn);
+    });
+  }
+
+  const emoteStrip = document.getElementById('avatarEmoteStrip');
+  if (emoteStrip) {
+    emoteStrip.innerHTML = '';
+    STUDIO_EMOTE_LIST.forEach((em) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `studio-emote-chip ${currentStudioEmote === em.id ? 'active' : ''}`;
+      chip.textContent = `${em.icon} ${em.label}`;
+      chip.onclick = () => {
+        currentStudioEmote = em.id;
+        if (studioPreviewMode === 'shared' && sharedStudioBridge?.playEmote) {
+          sharedStudioBridge.playEmote(em.id);
+        } else if (previewAvatar) {
+          if (em.id === 'idle') {
+            previewAvatar.emote = null;
+            previewAvatar.setLocomotion('idle');
+          } else {
+            previewAvatar.playEmote(em.id, true);
+          }
+        }
+        renderStudioStageWidgets();
+      };
+      emoteStrip.appendChild(chip);
+    });
+  }
+
+  const lightBtn = document.getElementById('btnStudioLightToggle');
+  if (lightBtn) {
+    lightBtn.textContent = currentStudioLighting === 'day' ? '☀️ Ánh Sáng: Ngày' : '🌙 Ánh Sáng: Đêm';
+    lightBtn.classList.toggle('active', currentStudioLighting === 'day');
+  }
+  const rotBtn = document.getElementById('btnStudioAutoRotate');
+  if (rotBtn) {
+    rotBtn.textContent = currentStudioAutoRotate ? '🔄 Đang Xoay 360°' : '🔄 Tự Xoay';
+    rotBtn.classList.toggle('active', currentStudioAutoRotate);
+  }
+}
+
 export function openAvatarStudioModal(customConfig, onSave) {
-  workingConfig = JSON.parse(JSON.stringify(customConfig || loadAvatarCustomization()));
+  const store = loadPresetStore(getDefaultCustomization);
+  currentPresetSlot = store.activeSlot || 'custom';
+  workingConfig = JSON.parse(JSON.stringify(customConfig || store.slots[currentPresetSlot] || loadAvatarCustomization()));
+  if (studioShopBridge?.getEquipped) {
+    const eq = studioShopBridge.getEquipped() || {};
+    workingConfig.equippedAccessory = eq.accessory || null;
+    workingConfig.equippedAura = eq.aura || null;
+  }
   studioSaveCallback = onSave || null;
 
   const modal = document.getElementById('dlgAvatarCustomizer');
@@ -1184,11 +1262,16 @@ export function openAvatarStudioModal(customConfig, onSave) {
   // Bind UI & Escape listeners FIRST so controls ALWAYS remain responsive even if 3D init fails
   bindStudioGlobalEvents();
   modal.classList.remove('hidden');
+  renderStudioStageWidgets();
   setStudioTab(currentTab);
 
   const canvas = document.getElementById('avatarPreviewCanvas');
   try {
     initAvatarStudioScene(canvas);
+    if (studioPreviewMode === 'shared') {
+      sharedStudioBridge?.setLighting?.(currentStudioLighting);
+      sharedStudioBridge?.setAutoRotate?.(currentStudioAutoRotate);
+    }
     updatePreviewAvatar(workingConfig);
   } catch (err) {
     console.error('Avatar Studio open preview error:', err);
@@ -1250,7 +1333,7 @@ function bindStudioGlobalEvents() {
 
   document.getElementById('btnSaveAvatarStudio')?.addEventListener('click', () => {
     try {
-      saveAvatarCustomization(workingConfig);
+      saveAvatarCustomization(workingConfig, currentPresetSlot);
       if (typeof studioSaveCallback === 'function') {
         studioSaveCallback(workingConfig);
       }
@@ -1269,6 +1352,24 @@ function bindStudioGlobalEvents() {
     randomizeCustomization();
     updatePreviewAvatar(workingConfig);
     renderStudioContent();
+  });
+
+  document.getElementById('btnStudioLightToggle')?.addEventListener('click', () => {
+    currentStudioLighting = currentStudioLighting === 'day' ? 'night' : 'day';
+    if (studioPreviewMode === 'shared' && sharedStudioBridge?.setLighting) {
+      sharedStudioBridge.setLighting(currentStudioLighting);
+    } else if (previewScene) {
+      previewScene.background = new THREE.Color(currentStudioLighting === 'day' ? '#dbeafe' : '#0b1224');
+    }
+    renderStudioStageWidgets();
+  });
+
+  document.getElementById('btnStudioAutoRotate')?.addEventListener('click', () => {
+    currentStudioAutoRotate = !currentStudioAutoRotate;
+    if (studioPreviewMode === 'shared' && sharedStudioBridge?.setAutoRotate) {
+      sharedStudioBridge.setAutoRotate(currentStudioAutoRotate);
+    }
+    renderStudioStageWidgets();
   });
 
   const tabBtns = modal.querySelectorAll('.avatar-tab-btn');
@@ -1327,7 +1428,59 @@ function renderStudioContent() {
     renderLayeredTab(container);
   } else if (currentTab === 'classic') {
     renderClassicTab(container);
+  } else if (currentTab === 'shop') {
+    renderShopCosmeticsTab(container);
   }
+}
+
+function renderShopCosmeticsTab(container) {
+  const sec = document.createElement('div');
+  sec.className = 'avatar-section';
+  sec.innerHTML = `<div class="avatar-section-title">✨ Kho Phụ Kiện, Hào Quang & Nametag VIP (Casino Boutique)</div>`;
+
+  if (!studioShopBridge?.getItems) {
+    sec.innerHTML += `<p class="hint">Vào phòng để đồng bộ kho đồ VIP Casino của bạn.</p>`;
+    container.appendChild(sec);
+    return;
+  }
+
+  const items = studioShopBridge.getItems() || [];
+  const inv = new Set(studioShopBridge.getInventory?.() || []);
+  const eq = studioShopBridge.getEquipped?.() || {};
+
+  const grid = document.createElement('div');
+  grid.className = 'catalog-grid';
+  items.forEach((item) => {
+    const owned = inv.has(item.id);
+    const equipped = eq[item.category] === item.id;
+    const card = document.createElement('div');
+    card.className = `catalog-card ${equipped ? 'active' : ''}`;
+    card.innerHTML = `
+      <div class="catalog-card-icon">${item.icon || '✨'}</div>
+      <div class="catalog-card-name">${item.name}</div>
+      <div class="catalog-card-desc">${item.desc || ''}</div>
+      <span class="studio-shop-badge ${owned ? '' : 'locked'}">${equipped ? '✅ Đang Đeo' : owned ? '🎒 Đã Sở Hữu' : `🪙 ${item.price} Xu`}</span>
+    `;
+    card.onclick = () => {
+      if (!owned) {
+        studioShopBridge.onLockedClick?.(item);
+        return;
+      }
+      if (equipped) {
+        studioShopBridge.unequipItem?.(item.category);
+      } else {
+        studioShopBridge.equipItem?.(item.id);
+      }
+      const nextEq = studioShopBridge.getEquipped?.() || {};
+      workingConfig.equippedAccessory = nextEq.accessory || null;
+      workingConfig.equippedAura = nextEq.aura || null;
+      updatePreviewAvatar(workingConfig);
+      renderStudioContent();
+    };
+    grid.appendChild(card);
+  });
+  sec.appendChild(grid);
+  container.appendChild(sec);
 }
 
 function renderBodyTab(container) {

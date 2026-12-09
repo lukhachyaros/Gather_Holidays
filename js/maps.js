@@ -130,9 +130,57 @@ export function validMap(m) {
   );
 }
 
+// Config-driven Safe Zone & playable bounds per map/theme (eliminates hardcoded coordinate traps)
+export function getMapConfig(themeKey = 'christmas', map = null) {
+  const expanded = ['christmas', 'halloween', 'valentine'].includes(themeKey);
+  const w = Number.isInteger(map?.w) ? map.w : (expanded ? 36 : 30);
+  const h = Number.isInteger(map?.h) ? map.h : (expanded ? 24 : 22);
+
+  const rawSafe = map?.safeZone;
+  const safeMinX = Number.isFinite(rawSafe?.minX) ? rawSafe.minX : Math.min(9.0, Math.max(1.5, w * 0.3));
+  const safeMaxX = Number.isFinite(rawSafe?.maxX) ? rawSafe.maxX : Math.min(20.0, w - 2.0);
+  const safeMinY = Number.isFinite(rawSafe?.minY) ? rawSafe.minY : Math.min(1.5, h - 4.0);
+  const safeMaxY = Number.isFinite(rawSafe?.maxY) ? rawSafe.maxY : Math.min(8.2, h - 2.0);
+
+  return {
+    theme: themeKey,
+    w,
+    h,
+    safeZone: {
+      minX: Math.max(1, Math.min(safeMinX, w - 2)),
+      maxX: Math.max(2, Math.min(safeMaxX, w - 1)),
+      minY: Math.max(1, Math.min(safeMinY, h - 2)),
+      maxY: Math.max(2, Math.min(safeMaxY, h - 1)),
+    },
+    playableBounds: {
+      minX: 2.0,
+      maxX: Math.max(6.0, w - 2.0),
+      minY: 2.0,
+      maxY: Math.max(6.0, h - 2.0),
+    },
+    dragonAirspace: {
+      minX: 3.5,
+      maxX: Math.max(10.0, w - 3.5),
+      minY: 3.5,
+      maxY: Math.max(10.0, h - 2.5),
+      minH: 3.2,
+      maxH: 46.0,
+    },
+    patrolCenter: {
+      x: Math.round((w / 2) * 10) / 10,
+      y: Math.round((h / 2) * 10) / 10,
+    },
+  };
+}
+
+export function isPointInSafeZone(x, y, mapConfig = null) {
+  const sz = mapConfig?.safeZone || { minX: 9.0, maxX: 20.0, minY: 1.5, maxY: 8.2 };
+  return x >= sz.minX && x <= sz.maxX && y >= sz.minY && y <= sz.maxY;
+}
+
 // Expand legacy seasonal rooms while preserving the old play area, custom tiles, and spawn.
 export function migrateLegacyThemeMap(map, themeKey) {
-  if (!validMap(map) || map.w !== 30 || map.h !== 22) return map;
+  if (!validMap(map) || map.custom || map.w !== 30 || map.h !== 22) return map;
   if (!['christmas', 'halloween', 'valentine'].includes(themeKey)) return map;
 
   const expanded = buildThemeMap(themeKey);

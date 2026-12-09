@@ -55,6 +55,7 @@ import {
   openPlinko,
   getChips,
   addChips,
+  spendChips,
   resetChips,
   resetCoins,
   redeemCode,
@@ -71,7 +72,22 @@ import {
   loadAvatarCustomization,
   openAvatarStudioModal,
   registerSharedStudioRenderer,
+  registerStudioShopBridge,
 } from './avatar_customizer.js';
+import {
+  PLAZA_PERKS,
+  NIGHT_WEATHER_PRESETS,
+  setWalletChipsBridge,
+  setWalletChangeListener,
+  getSeasonalTokens,
+  awardActivityReward,
+  purchasePerk,
+  setChaosHourUntil,
+  isChaosHourActive,
+  getChaosHourRemainingSec,
+  grantRunwayWeatherPrivilege,
+  hasRunwayWeatherPrivilege,
+} from './wallet.js';
 import { EngineLoop } from './engine/EngineLoop.js';
 import { InputManager } from './engine/InputManager.js';
 import { HUDManager } from './engine/HUDManager.js';
@@ -649,6 +665,76 @@ bindAdminFXContext({
   findPeerByName,
 });
 
+function updateUnifiedWalletUI() {
+  const tokEl = $('statTokensVal');
+  if (tokEl) tokEl.textContent = `${getSeasonalTokens()} Token`;
+  updateCasinoChipsUI();
+  const pTok = $('perksTokenBal');
+  if (pTok) pTok.textContent = `${getSeasonalTokens()}`;
+  const pChip = $('perksChipBal');
+  if (pChip) pChip.textContent = `${getChips()}`;
+  const pChaos = $('perksChaosStatus');
+  if (pChaos) {
+    pChaos.textContent = isChaosHourActive()
+      ? `⚡ CHAOS HOUR x2 THƯỞNG (${getChaosHourRemainingSec()}s)`
+      : hasRunwayWeatherPrivilege()
+      ? '👑 Đặc quyền Quán quân Sàn Diễn: Miễn phí Thời tiết đêm!'
+      : 'Chế độ thường';
+  }
+}
+
+setWalletChipsBridge({ getChips, addChips, spendChips });
+setWalletChangeListener(() => updateUnifiedWalletUI());
+
+registerStudioShopBridge({
+  getItems: () => CASINO_SHOP_ITEMS,
+  getInventory,
+  getEquipped,
+  equipItem: (id) => {
+    equipShopItem(id);
+    if (me?.av) {
+      const eq = getEquipped();
+      me.av.setAccessory(eq.accessory || null);
+      me.av.setAura(eq.aura || null);
+      me.av.setNametag(eq.nametag || null);
+      syncMyAppearance();
+    }
+  },
+  unequipItem: (cat) => {
+    unequipShopItem(cat);
+    if (me?.av) {
+      const eq = getEquipped();
+      me.av.setAccessory(eq.accessory || null);
+      me.av.setAura(eq.aura || null);
+      me.av.setNametag(eq.nametag || null);
+      syncMyAppearance();
+    }
+  },
+  onLockedClick: (item) => {
+    toast(`🪙 Món "${item.name}" có giá ${item.price} Xu — hãy ghé VIP Pub & Boutique trong phòng Casino để sở hữu!`);
+  },
+});
+
+function compressPhotoForWall(dataUrl) {
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = 256;
+        c.height = 160;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(img, 0, 0, 256, 160);
+        resolve(c.toDataURL('image/jpeg', 0.62));
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 seasonalActivities = new SeasonalActivities({
   getState: () => state,
   getSelfId: () => authorityClient.connected ? authorityClient.userId : net?.selfId,
@@ -673,6 +759,63 @@ seasonalActivities = new SeasonalActivities({
       return renderer.domElement.toDataURL('image/png');
     } catch {
       return null;
+    }
+  },
+  onPinPhotoToWall: async (shot) => {
+    if (!shot?.image) return;
+    const compact = await compressPhotoForWall(shot.image);
+    if (!compact || compact.length > 32000) {
+      toast('⚠️ Không thể nén ảnh để ghim lên Tường Ảnh 3D.');
+      return;
+    }
+    emitOp({
+      k: 'photo_wall_pin',
+      id: `pw_${Date.now().toString(36)}_${Math.floor(Math.random() * 999)}`,
+      image: compact,
+      label: String(shot.label || 'Khoảnh khắc lễ hội').slice(0, 32),
+      by: me?.name || 'Người chơi',
+    });
+    const rw = awardActivityReward('photo_pin');
+    toast(`📌 Đã ghim ảnh lên Tường Ảnh 3D cho cả phòng ngắm! (+${rw.tokensAdded} Token, +${rw.chipsAdded} Xu)`);
+  },
+  onSeasonalReward: (op, senderId, curState) => {
+    const myId = authorityClient.connected ? authorityClient.userId : net?.selfId;
+    if (senderId === myId) {
+      const actionMap = {
+        tree_contribute: 'tree_contribute',
+        sled_finish: 'sled_finish',
+        dance_score: 'dance_finish',
+        mansion_unlock: 'mansion_unlock',
+        photo_spot: 'photo_pin',
+      };
+      const rk = actionMap[op?.action];
+      if (rk) {
+        const rw = awardActivityReward(rk);
+        if (rw.ok) toast(`✨ +${rw.tokensAdded} Token Mùa Lễ & +${rw.chipsAdded} Xu (${rw.label})!`);
+      }
+    }
+    // Lv5 Christmas Tree (24/24) activates room-wide Gift Rain buff!
+    const treeCount = curState?.seasonalEvents?.christmas?.tree?.contributions?.length || 0;
+    if (curState?.theme === 'christmas' && treeCount >= 24) {
+      minigames?.setGiftRainActive(true);
+    }
+    // Halloween Costume Runway winner unlocks Night Weather Control!
+    const runway = curState?.seasonalEvents?.halloween?.costumeRunway;
+    if (runway?.entries?.length >= 2 && Array.isArray(runway?.votes) && runway.votes.length > 0) {
+      const tallies = new Map();
+      for (const v of runway.votes) {
+        if (v?.targetId) tallies.set(v.targetId, (tallies.get(v.targetId) || 0) + 1);
+      }
+      let winnerId = null;
+      let maxVotes = 0;
+      for (const [uid, cnt] of tallies) {
+        if (cnt > maxVotes) { maxVotes = cnt; winnerId = uid; }
+      }
+      if (winnerId && winnerId === myId && !hasRunwayWeatherPrivilege()) {
+        grantRunwayWeatherPrivilege(true);
+        const rw = awardActivityReward('runway_win');
+        toast(`👑 QUÁN QUÂN SÀN DIỄN HALLOWEEN! Bạn mở khóa miễn phí Điều Khiển Thời Tiết Đêm (+${rw.tokensAdded} Token, +${rw.chipsAdded} Xu)!`);
+      }
     }
   },
 });
@@ -1519,8 +1662,17 @@ async function start() {
   $('topTheme').classList.toggle('hidden', roomName === SECRET_CASINO_ROOM);
   $('statFps').textContent = '⚡ 60 FPS';
   playBgm(state.theme);
-  minigames?.setTheme(state.theme);
+  minigames?.setTheme(state.theme, state.map);
   seasonalActivities?.setTheme(state.theme);
+  if (Array.isArray(state.photoWall) && state.photoWall.length) {
+    world?.updatePhotoWall(state.photoWall);
+  }
+  if (state.nightWeather && state.nightWeather !== 'default') {
+    world?.setNightWeather(state.nightWeather);
+  }
+  if (state.theme === 'christmas' && (state.seasonalEvents?.christmas?.tree?.contributions?.length || 0) >= 24) {
+    minigames?.setGiftRainActive(true);
+  }
   if (authorityClient.enabled) {
     try {
       await authorityClient.connect({ roomId: roomName, theme: state.theme, name: me.name, memberId: net.selfId, host: isHost() });
@@ -1922,7 +2074,9 @@ const handlers = {
       $('topTheme').value = state.theme;
       $('topTheme').classList.toggle('hidden', roomName === SECRET_CASINO_ROOM);
       playBgm(state.theme);
-      minigames?.setTheme(state.theme);
+      minigames?.setTheme(state.theme, state.map);
+      if (Array.isArray(state.photoWall)) world?.updatePhotoWall(state.photoWall);
+      if (state.nightWeather) world?.setNightWeather(state.nightWeather);
       applyMedia(state.mediaCurrent);
       updateScreenShareOnTv();
       updateHostUI();
@@ -1996,11 +2150,12 @@ function applyOp(op, senderId = null) {
         state.theme = op.theme;
         state.map = buildThemeMap(op.theme);
         state.decor = [];
+        state.nightWeather = 'default';
         if ($('topTheme')) $('topTheme').value = op.theme;
         leaveSeat();
         playBgm(op.theme);
         world.sync(state, roomName);
-        minigames?.setTheme(op.theme);
+        minigames?.setTheme(op.theme, state.map);
         seasonalActivities?.setTheme(op.theme);
         broadcastMyRoomToLobby();
         if (op.theme === 'casino') {
@@ -2621,9 +2776,127 @@ function applyOp(op, senderId = null) {
       if (changed) world?.syncSeasonalEventVisuals(state.seasonalEvents, state.theme);
       break;
     }
+    case 'perk_priority_tv': {
+      if (op.media && (op.media.vid || op.media.url)) {
+        state.mediaCurrent = { ...op.media, playing: true, t: 0, at: Date.now() };
+        applyMedia(state.mediaCurrent, true);
+        updateMediaDialog();
+        toast(`🎬 ${op.by || 'Khách VIP'} đã dùng Đặc Quyền Đổi Video TV Ưu Tiên!`);
+      }
+      break;
+    }
+    case 'perk_named_fireworks': {
+      minigames?.launchNamedSkyFireworks(op.text || op.by || 'LỄ HỘI VUI VẺ', op.by || 'Khách VIP');
+      toast(`🎆 ${op.by || 'Khách VIP'} đã khai hỏa Pháo Hoa Tên Riêng: "${op.text || 'Chúc Mừng Lễ Hội'}"!`);
+      return;
+    }
+    case 'perk_chaos_hour': {
+      const until = Number(op.until) || (Date.now() + 60000);
+      setChaosHourUntil(until);
+      minigames?.setGiftRainActive(true);
+      minigames?.launchNamedSkyFireworks('⚡ HOLIDAY CHAOS HOUR x2 ⚡', op.by || 'Quảng Trường');
+      toast(`⚡ ${op.by || 'Khách VIP'} ĐÃ KÍCH HOẠT HOLIDAY CHAOS HOUR (60s): x2 Token & Xu + Mưa Quà Tặng!`);
+      updateUnifiedWalletUI();
+      setTimeout(() => {
+        if (!isChaosHourActive()) {
+          const treeCount = state?.seasonalEvents?.christmas?.tree?.contributions?.length || 0;
+          if (!(state?.theme === 'christmas' && treeCount >= 24)) {
+            minigames?.setGiftRainActive(false);
+          }
+          updateUnifiedWalletUI();
+        }
+      }, Math.max(1000, until - Date.now() + 500));
+      return;
+    }
+    case 'weather_effect': {
+      const modeKey = NIGHT_WEATHER_PRESETS[op.mode] ? op.mode : 'default';
+      state.nightWeather = modeKey;
+      world?.setNightWeather(modeKey);
+      const info = NIGHT_WEATHER_PRESETS[modeKey];
+      toast(`${info?.icon || '🌙'} ${op.by || 'Quán Quân'} đã đổi Thời Tiết Đêm sang: ${info?.label || modeKey}!`);
+      break;
+    }
+    case 'photo_wall_pin': {
+      if (typeof op.image === 'string' && op.image.startsWith('data:image/') && op.image.length <= 36000) {
+        if (!Array.isArray(state.photoWall)) state.photoWall = [];
+        if (!state.photoWall.some((p) => p.id === op.id)) {
+          state.photoWall.unshift({
+            id: op.id || uid(),
+            image: op.image,
+            label: String(op.label || 'Khoảnh khắc').slice(0, 32),
+            by: String(op.by || 'Người chơi').slice(0, 20),
+          });
+          state.photoWall = state.photoWall.slice(0, 6);
+          world?.updatePhotoWall(state.photoWall);
+          if (op.by && op.by !== me?.name) {
+            toast(`📸 ${op.by} vừa ghim một bức ảnh kỷ niệm lên Tường Ảnh 3D!`);
+          }
+        }
+      }
+      break;
+    }
+    case 'coop_emote': {
+      const clip = op.clip || 'handshake';
+      const emoji = op.emoji || (clip === 'hug' ? '🤗' : clip === 'trickOrTreat' ? '🎃' : '🤝');
+      const spacing = clip === 'hug' ? 0.34 : clip === 'trickOrTreat' ? 0.58 : 0.48;
+      const midX = Number(op.midX);
+      const midY = Number(op.midY);
+      const myId = net?.selfId;
+      const fromP = op.fromId === myId ? me : peers.get(op.fromId);
+      const targetP = op.targetId === myId ? me : peers.get(op.targetId);
+
+      if (fromP && targetP && Number.isFinite(midX) && Number.isFinite(midY)) {
+        let dx = targetP.x - fromP.x;
+        let dy = targetP.y - fromP.y;
+        const len = Math.hypot(dx, dy) || 1;
+        dx /= len;
+        dy /= len;
+
+        const fx = midX - dx * spacing;
+        const fy = midY - dy * spacing;
+        const tx = midX + dx * spacing;
+        const ty = midY + dy * spacing;
+
+        if (op.fromId === myId && !me.seatSlot) {
+          me.x = fx;
+          me.y = fy;
+          me.r = Math.atan2(dx, dy);
+          me.av?.playEmote(clip, false);
+        } else if (op.targetId === myId && !me.seatSlot) {
+          me.x = tx;
+          me.y = ty;
+          me.r = Math.atan2(-dx, -dy);
+          me.av?.playEmote(clip, false);
+          toast(`${emoji} Bạn và ${op.fromName || 'bạn bè'} vừa thực hiện Emote đôi!`);
+        }
+
+        if (op.fromId !== myId && fromP.av) {
+          fromP.x = fx;
+          fromP.y = fy;
+          fromP.r = Math.atan2(dx, dy);
+          fromP.av.playEmote(clip, false);
+        }
+        if (op.targetId !== myId && targetP.av) {
+          targetP.x = tx;
+          targetP.y = ty;
+          targetP.r = Math.atan2(-dx, -dy);
+          targetP.av.playEmote(clip, false);
+        }
+        floaters.push({ e: emoji, who: op.fromId === myId ? 'me' : op.fromId, t: Date.now() });
+        floaters.push({ e: clip === 'hug' ? '💖' : emoji, who: op.targetId === myId ? 'me' : op.targetId, t: Date.now() });
+        playSfx('xmas_bell', state.theme);
+      }
+      return;
+    }
     case 'mg_snowball_throw':
     case 'mg_cupid_shoot':
     case 'mg_tet_cannon':
+    case 'mg_cocoa_heal':
+    case 'mg_dragon_lixi_drop':
+    case 'mg_drop_collect':
+    case 'mg_dragon_coop_join':
+    case 'mg_dragon_coop_leave':
+    case 'mg_dragon_race_finish':
     case 'mg_halloween_lantern':
     case 'mg_pvp_ko':
     case 'dragon_mount': {
@@ -2634,7 +2907,7 @@ function applyOp(op, senderId = null) {
   state.v = Math.max(state.v || 0, op.v || 0);
   const EPHEMERAL_OPS = new Set([
     'casino_broadcast', 'firework', 'vampireScare', 'mediaSync', 'tvScroll',
-    'love_wishing_toss', 'dragon_mount',
+    'love_wishing_toss', 'dragon_mount', 'perk_named_fireworks', 'perk_chaos_hour', 'coop_emote',
   ]);
   if (isHost() && state && !EPHEMERAL_OPS.has(op.k) && !String(op.k || '').startsWith('mg_')) {
     net?.send('state', state);
@@ -2881,9 +3154,36 @@ function refreshRecipients() {
   if ([...s.options].some(o => o.value === cur)) s.value = cur;
 }
 
+let lastCoopRewardAt = 0;
+
 function doSocialAction(emoji, clip, toPeerId = null, hold = true) {
   // Emotes switch immediately with zero latency; only projectile tomato has cooldown
   if (clip === 'throwTomato' && !checkCooldown()) return;
+
+  if (toPeerId && peers.has(toPeerId) && (clip === 'handshake' || clip === 'hug' || clip === 'trickOrTreat')) {
+    const p = peers.get(toPeerId);
+    const dist = Math.hypot((p.x || 0) - me.x, (p.y || 0) - me.y);
+    if (dist <= 3.6 && !me.seatSlot) {
+      emitOp({
+        k: 'coop_emote',
+        fromId: net?.selfId,
+        fromName: me.name,
+        targetId: toPeerId,
+        clip,
+        emoji,
+        midX: (me.x + p.x) / 2,
+        midY: (me.y + p.y) / 2,
+      });
+      const now = Date.now();
+      if (now - lastCoopRewardAt > 15000) {
+        lastCoopRewardAt = now;
+        const rw = awardActivityReward('coop_emote');
+        toast(`${emoji} Emote đôi cùng ${p.name}! (+${rw.tokensAdded} Token, +${rw.chipsAdded} Xu)`);
+      }
+      return;
+    }
+  }
+
   me.av?.playEmote(clip, hold);
   floaters.push({ e: emoji, who: 'me', t: Date.now() });
   net.send('emote', { e: emoji, clip, to: toPeerId, hold });
@@ -4273,9 +4573,140 @@ $('btnStartFreeDragonRide').onclick = () => {
   minigames?.startDragonRide(0);
 };
 
+if ($('btnCoopDragonJoin')) {
+  $('btnCoopDragonJoin').onclick = () => {
+    closeDialog('dlgDragonAltar');
+    minigames?.joinCoopDragonRide();
+  };
+}
+
+if ($('btnDragonDropLixi')) {
+  $('btnDragonDropLixi').onclick = () => {
+    minigames?.dropDragonLixi();
+  };
+}
+
 $('btnExitDragonFlight').onclick = () => {
   minigames?.stopDragonRide();
 };
+
+function activatePlazaPerk(perkId, currency = 'tokens') {
+  if (!me?.started || !state) {
+    toast('⚠️ Hãy vào phòng lễ hội trước khi kích hoạt Đặc Quyền Quảng Trường!');
+    return;
+  }
+  const customInput = ($('inPerkCustomText')?.value || '').trim();
+
+  // Pre-validate Priority TV input BEFORE spending currency
+  let parsedTv = null;
+  if (perkId === 'priority_tv') {
+    parsedTv = classifyMediaInput(customInput);
+    if (!parsedTv) {
+      toast('🎬 Hãy dán link YouTube hoặc trang web hợp lệ vào ô trên trước khi đổi Video TV ưu tiên!');
+      $('inPerkCustomText')?.focus();
+      return;
+    }
+  }
+
+  const res = purchasePerk(perkId, currency);
+  if (!res.ok) {
+    toast(`⚠️ ${res.reason}`);
+    return;
+  }
+
+  if (perkId === 'priority_tv') {
+    emitOp({
+      k: 'perk_priority_tv',
+      by: me.name,
+      media: {
+        id: uid(),
+        kind: parsedTv.kind,
+        vid: parsedTv.vid || '',
+        url: parsedTv.url || '',
+        title: parsedTv.title || `Ưu tiên bởi ${me.name}`,
+        by: me.name,
+      },
+    });
+  } else if (perkId === 'named_fireworks') {
+    emitOp({
+      k: 'perk_named_fireworks',
+      by: me.name,
+      text: customInput || `CHÚC MỪNG LỄ HỘI - ${me.name}`,
+    });
+  } else if (perkId === 'chaos_hour') {
+    emitOp({
+      k: 'perk_chaos_hour',
+      by: me.name,
+      until: Date.now() + 60000,
+    });
+  } else if (perkId === 'night_weather') {
+    const modeKey = $('selPerkWeather')?.value || 'blood_moon';
+    emitOp({
+      k: 'weather_effect',
+      by: me.name,
+      mode: modeKey,
+    });
+  }
+
+  updateUnifiedWalletUI();
+  renderPlazaPerksDialog();
+  closeDialog('dlgPlazaPerks');
+}
+
+function renderPlazaPerksDialog() {
+  updateUnifiedWalletUI();
+  const list = $('plazaPerksList');
+  if (!list) return;
+  list.innerHTML = '';
+  const freeWeather = hasRunwayWeatherPrivilege();
+  PLAZA_PERKS.forEach((perk) => {
+    const card = document.createElement('div');
+    card.className = 'room-card';
+    card.style.alignItems = 'flex-start';
+    const isFree = perk.id === 'night_weather' && freeWeather;
+    card.innerHTML = `
+      <div class="room-card-left" style="flex:1">
+        <div class="room-theme-icon">${perk.icon}</div>
+        <div class="room-meta">
+          <div class="room-title-row">
+            <span class="room-title">${escHtml(perk.name)}</span>
+            ${isFree ? '<span class="room-tag public">👑 Miễn phí Quán Quân</span>' : ''}
+          </div>
+          <div class="hint">${escHtml(perk.desc)}</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:5px;flex-shrink:0">
+        <button class="primary room-join-btn" data-perk="${perk.id}" data-cur="tokens" type="button">
+          ${isFree ? '🌙 Dùng Miễn Phí' : `✨ ${perk.costTokens} Token`}
+        </button>
+        ${
+          isFree
+            ? ''
+            : `<button class="warn room-join-btn" data-perk="${perk.id}" data-cur="chips" type="button">🪙 ${perk.costChips} Xu</button>`
+        }
+      </div>
+    `;
+    card.querySelectorAll('button[data-perk]').forEach((btn) => {
+      btn.onclick = () => activatePlazaPerk(btn.dataset.perk, btn.dataset.cur);
+    });
+    list.appendChild(card);
+  });
+}
+
+function openPlazaPerksDialog() {
+  renderPlazaPerksDialog();
+  openDialog('dlgPlazaPerks');
+}
+
+if ($('btnPlazaPerks')) {
+  $('btnPlazaPerks').onclick = () => {
+    closeDrawer?.();
+    openPlazaPerksDialog();
+  };
+}
+if ($('statTokensBtn')) {
+  $('statTokensBtn').onclick = () => openPlazaPerksDialog();
+}
 
 function updateStatusBadges() {
   if (!me) return;
@@ -5364,17 +5795,19 @@ function getInteractWorldPosition(target) {
 function buildRadarTargets() {
   const targets = [];
   if (!me || !state) return targets;
-  // 1. Halloween Vampire Boss off-screen directional indicator
-  if (state.theme === 'halloween' && world?.vampireNPC) {
-    const vp = world.vampireNPC.position;
-    targets.push({
-      id: 'vampire_boss',
-      type: 'vampire',
-      icon: '🧛',
-      label: minigames?.vampireHunt ? 'SĂN ĐUỔI!' : 'Vampire',
-      urgent: !!minigames?.vampireHunt,
-      worldPos: vp,
-    });
+  // 1. Halloween Vampire Boss / A* Stalker off-screen directional indicator
+  if (state.theme === 'halloween') {
+    const vp = minigames?.getVampireWorldPos?.() || world?.vampireNPC?.position;
+    if (vp) {
+      targets.push({
+        id: 'vampire_boss',
+        type: 'vampire',
+        icon: '🧛',
+        label: minigames?.vampireHunt ? 'SĂN ĐUỔI!' : 'Vampire',
+        urgent: !!minigames?.vampireHunt,
+        worldPos: vp,
+      });
+    }
   }
   // 2. Active Golden Dragon off-screen indicator on Tet
   if (state.theme === 'tet' && minigames?.dragon?.group && !minigames.isRiding()) {
@@ -5386,7 +5819,21 @@ function buildRadarTargets() {
       worldPos: minigames.dragon.group.position,
     });
   }
-  // 3. Speaking Voice Chat peers off-screen
+  // 3. Collectible Gift Rain & Dragon Golden Lixi Drops
+  const drops = minigames?.getActiveDrops?.() || [];
+  for (let i = 0; i < Math.min(3, drops.length); i++) {
+    const d = drops[i];
+    if (d?.mesh) {
+      targets.push({
+        id: 'drop_' + d.id,
+        type: 'gift',
+        icon: d.kind === 'lixi' ? '🧧' : '🎁',
+        label: d.kind === 'lixi' ? 'Lì Xì' : 'Quà Rơi',
+        worldPos: d.mesh.position,
+      });
+    }
+  }
+  // 4. Speaking Voice Chat peers off-screen
   for (const [id, p] of peers) {
     if (p.av?.speakingBadge?.visible) {
       targets.push({
@@ -7161,6 +7608,6 @@ function executeAdminCommand(raw) {
   }
 }
 
-// Initial UI refresh for top-right wallet and title badges
-updateCasinoChipsUI();
+// Initial UI refresh for top-right wallet, seasonal tokens and title badges
+updateUnifiedWalletUI();
 updateTitleUI();

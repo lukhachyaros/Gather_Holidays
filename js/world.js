@@ -569,6 +569,164 @@ export class World {
     return true;
   }
 
+  setNightWeather(mode = 'default') {
+    const m = String(mode || 'default');
+    this.nightWeatherMode = m;
+    if (m === 'default') {
+      this.applyTheme(this.themeKey || 'christmas');
+      return;
+    }
+    const presets = {
+      blood_moon: { bg: 0x260712, fogNear: 26, fogFar: 82, hemi: '#fb7185', sun: '#ef4444', hemiI: 0.72, sunI: 0.85 },
+      mystic_fog: { bg: 0x161133, fogNear: 12, fogFar: 54, hemi: '#a78bfa', sun: '#38bdf8', hemiI: 0.78, sunI: 0.58 },
+      lightning_storm: { bg: 0x090f20, fogNear: 22, fogFar: 74, hemi: '#93c5fd', sun: '#e0f2fe', hemiI: 0.58, sunI: 0.72 },
+      aurora_night: { bg: 0x061b26, fogNear: 32, fogFar: 105, hemi: '#34d399', sun: '#a855f7', hemiI: 0.96, sunI: 0.88 },
+    };
+    const p = presets[m];
+    if (!p) return;
+    const bg = new THREE.Color(p.bg);
+    this.bgColor = bg;
+    this.dayFogColor = bg.clone();
+    this.scene.fog = new THREE.Fog(bg, p.fogNear, p.fogFar);
+    this.hemi.color.set(p.hemi);
+    this.hemi.intensity = p.hemiI;
+    this.sun.color.set(p.sun);
+    this.sun.intensity = p.sunI;
+    this.dayHemiIntensity = p.hemiI;
+    this.daySunIntensity = p.sunI;
+  }
+
+  buildPhotoBoothWall(map) {
+    this.photoWallSlots = [];
+    const wall = new THREE.Group();
+    wall.name = 'PhotoBoothWall3D';
+
+    // Elegant wooden & neon festival photo board near the west side of the central plaza
+    const board = new THREE.Mesh(
+      new THREE.BoxGeometry(5.6, 3.2, 0.24),
+      mat('#1e1b2e', { roughness: 0.55, metalness: 0.15 })
+    );
+    board.position.set(0, 2.25, 0);
+    board.castShadow = board.receiveShadow = true;
+    wall.add(board);
+
+    const trim = new THREE.Mesh(
+      new THREE.BoxGeometry(5.82, 3.42, 0.14),
+      mat('#f59e0b', { emissive: '#b45309', emissiveIntensity: 0.45, roughness: 0.35 })
+    );
+    trim.position.set(0, 2.25, -0.04);
+    wall.add(trim);
+
+    for (const sx of [-2.55, 2.55]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 3.85, 8), mat('#5c3a21', { roughness: 0.7 }));
+      post.position.set(sx, 1.92, 0);
+      wall.add(post);
+    }
+
+    // Illuminated Header Sign
+    const hc = document.createElement('canvas');
+    hc.width = 512;
+    hc.height = 80;
+    const hctx = hc.getContext('2d');
+    hctx.fillStyle = '#0f172a';
+    hctx.fillRect(0, 0, 512, 80);
+    hctx.strokeStyle = '#38bdf8';
+    hctx.lineWidth = 5;
+    hctx.strokeRect(4, 4, 504, 72);
+    hctx.fillStyle = '#fef08a';
+    hctx.font = 'bold 30px system-ui, sans-serif';
+    hctx.textAlign = 'center';
+    hctx.textBaseline = 'middle';
+    hctx.fillText('📸 TƯỜNG ẢNH KỶ NIỆM 3D', 256, 40);
+    const hTex = new THREE.CanvasTexture(hc);
+    hTex.colorSpace = THREE.SRGBColorSpace;
+    const headerSign = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.4, 0.68),
+      new THREE.MeshBasicMaterial({ map: hTex })
+    );
+    headerSign.position.set(0, 4.18, 0.14);
+    wall.add(headerSign);
+
+    // 6 Polaroid Photo Frames (2 rows × 3 cols)
+    const frameGeo = new THREE.PlaneGeometry(1.52, 1.15);
+    const borderGeo = new THREE.PlaneGeometry(1.66, 1.32);
+    const borderMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
+
+    for (let i = 0; i < 6; i++) {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      const px = (col - 1) * 1.78;
+      const py = row === 0 ? 2.86 : 1.46;
+
+      const border = new THREE.Mesh(borderGeo, borderMat);
+      border.position.set(px, py, 0.135);
+      wall.add(border);
+
+      const placeholderMat = new THREE.MeshBasicMaterial({ color: 0x1e293b });
+      const photoMesh = new THREE.Mesh(frameGeo, placeholderMat);
+      photoMesh.position.set(px, py + 0.04, 0.145);
+      wall.add(photoMesh);
+      this.photoWallSlots.push({ mesh: photoMesh, dataKey: '' });
+    }
+
+    const wx = Math.min(7.5, Math.max(3.5, (map?.w || 30) * 0.25)) * TILE;
+    const wz = Math.min(9.5, Math.max(5.5, (map?.h || 22) * 0.42)) * TILE;
+    wall.position.set(wx, 0, wz);
+    wall.rotation.y = Math.PI * 0.22;
+    this.group.add(wall);
+    this.photoWallGroup = wall;
+    if (this._pendingPhotoWall) {
+      this.updatePhotoWall(this._pendingPhotoWall);
+    }
+  }
+
+  updatePhotoWall(photos = []) {
+    this._pendingPhotoWall = Array.isArray(photos) ? photos : [];
+    if (!this.photoWallSlots || !this.photoWallSlots.length) return;
+    for (let i = 0; i < this.photoWallSlots.length; i++) {
+      const slot = this.photoWallSlots[i];
+      const item = this._pendingPhotoWall[i];
+      const key = item ? `${item.id || ''}:${(item.image || '').length}` : '';
+      if (slot.dataKey === key) continue;
+      slot.dataKey = key;
+
+      if (slot.mesh.material?.map) {
+        slot.mesh.material.map.dispose();
+        slot.mesh.material.map = null;
+      }
+      if (!item || typeof item.image !== 'string' || !item.image.startsWith('data:image/')) {
+        slot.mesh.material.color.setHex(0x1e293b);
+        slot.mesh.material.needsUpdate = true;
+        continue;
+      }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const c = document.createElement('canvas');
+          c.width = 256;
+          c.height = 192;
+          const ctx = c.getContext('2d');
+          ctx.drawImage(img, 0, 0, 256, 160);
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 160, 256, 32);
+          ctx.fillStyle = '#fef08a';
+          ctx.font = 'bold 14px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const cap = `${item.by || 'Khách'} · ${item.label || 'Kỷ niệm'}`.slice(0, 30);
+          ctx.fillText(cap, 128, 176);
+          const tex = new THREE.CanvasTexture(c);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          if (slot.mesh.material?.map) slot.mesh.material.map.dispose();
+          slot.mesh.material.color.setHex(0xffffff);
+          slot.mesh.material.map = tex;
+          slot.mesh.material.needsUpdate = true;
+        } catch {}
+      };
+      img.src = item.image;
+    }
+  }
+
   async buildMap(map, themeKey, roomSeed = 'lobby') {
     const th = THEMES[themeKey] || THEMES.christmas;
     if (this.communityTreeDecorationMesh) {
@@ -958,6 +1116,11 @@ export class World {
       this.vampireNPC.position.set(14.5 * TILE, 3.8, 11.5 * TILE);
       this.group.add(this.vampireNPC);
       this.applyModelReplacement(themeKey, 'vampire_npc', this.vampireNPC);
+    }
+
+    // 6. 3D Community Photo Booth Wall on festive plazas
+    if (themeKey !== 'casino') {
+      this.buildPhotoBoothWall(map);
     }
 
     this. sun.target.position.set((map.w * TILE) / 2, 0, (map.h * TILE) / 2);
@@ -1508,6 +1671,14 @@ export class World {
           }
         }
       }
+    }
+    // 8b. Dynamic Night Weather animation (Lightning Storm / Aurora shimmer)
+    if (this.nightWeatherMode === 'lightning_storm') {
+      const flash = Math.sin(this.t * 1.7) > 0.985 ? 2.6 : 1.0;
+      this.sun.intensity = (this.daySunIntensity || 0.72) * flash;
+    } else if (this.nightWeatherMode === 'aurora_night') {
+      const hue = 0.42 + Math.sin(this.t * 0.4) * 0.16;
+      this.hemi.color.setHSL(hue, 0.72, 0.56);
     }
   }
 

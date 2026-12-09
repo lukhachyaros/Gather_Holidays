@@ -304,7 +304,7 @@ export function applySeasonalEventOperation(state, op, senderId, senderName = 'N
 }
 
 export class SeasonalActivities {
-  constructor({ getState, getSelfId, getPlayerName, emitOp, toast, onCostumeSubmit, onCapturePhoto, getHeldItem, consumeHeldItem, getAuthorityEnabled, getServerNow }) {
+  constructor({ getState, getSelfId, getPlayerName, emitOp, toast, onCostumeSubmit, onCapturePhoto, onPinPhotoToWall, onSeasonalReward, getHeldItem, consumeHeldItem, getAuthorityEnabled, getServerNow }) {
     this.getState = getState;
     this.getSelfId = getSelfId;
     this.getPlayerName = getPlayerName;
@@ -312,6 +312,8 @@ export class SeasonalActivities {
     this.toast = toast;
     this.onCostumeSubmit = onCostumeSubmit;
     this.onCapturePhoto = onCapturePhoto;
+    this.onPinPhotoToWall = onPinPhotoToWall || null;
+    this.onSeasonalReward = onSeasonalReward || null;
     this.getHeldItem = getHeldItem || (() => null);
     this.consumeHeldItem = consumeHeldItem || (() => {});
     this.getAuthorityEnabled = getAuthorityEnabled || (() => false);
@@ -434,7 +436,12 @@ export class SeasonalActivities {
     const state = this.getState?.();
     const name = this.getPlayerName?.(senderId) || 'Người chơi';
     const changed = applySeasonalEventOperation(state, op, senderId, name);
-    if (changed) this.refresh();
+    if (changed) {
+      this.refresh();
+      try {
+        this.onSeasonalReward?.(op, senderId, state);
+      } catch {}
+    }
     return changed;
   }
 
@@ -472,10 +479,20 @@ export class SeasonalActivities {
       image.alt = shot.label;
       image.loading = 'lazy';
       const caption = this.el('span', shot.label + ' · ' + shot.at, 'seasonal-photo-caption');
+      const actionsRow = this.el('div', null, 'row');
       const download = this.el('a', '⬇ Tải ảnh', 'seasonal-photo-download');
       download.href = shot.image;
       download.download = 'gather-holidays-' + (index + 1) + '.png';
-      card.append(image, caption, download);
+      actionsRow.appendChild(download);
+      if (typeof this.onPinPhotoToWall === 'function') {
+        const pinBtn = this.el('button', '📌 Ghim Tường 3D', 'seasonal-button seasonal-small');
+        pinBtn.type = 'button';
+        pinBtn.onclick = () => {
+          this.onPinPhotoToWall(shot);
+        };
+        actionsRow.appendChild(pinBtn);
+      }
+      card.append(image, caption, actionsRow);
       gallery.appendChild(card);
     });
     this.body.appendChild(gallery);
