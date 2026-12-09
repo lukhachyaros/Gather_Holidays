@@ -4,6 +4,7 @@ import { THEMES } from './themes.js';
 import { getThemeFeatures } from './maps.js?v=20261114seasonalphase2';
 import { instantiateReplacement } from './model-library.js?v=2026111217';
 import { InstancedSparkPool, buildInstancedBatchesFromGroups } from './engine/ObjectPool.js';
+import { optimizeStaticHierarchy, optimizeAnimatedHierarchy, isMeaningfulUpdateFn } from './engine/SceneOptimizer.js';
 import {
   buildProp,
   buildTree,
@@ -283,34 +284,56 @@ export class World {
     this.features = { hotspots: [], seats: [], colliders: [], extraProps: [] };
     this.t = 0;
     this.timeOfDay = 'day';
+    this.maxPointLights = 2;
+    this.particleFrameSkip = 1;
+    this._particleTick = 0;
+    this._particleDtAcc = 0;
+    this._lastMapRef = null;
+    this._lastMapRowsLen = 0;
+    this._staticBatchGroups = new Map();
   }
 
   /** Reconcile scene with shared room state. */
   sync(state, roomSeed = 'lobby') {
     this.latestState = state;
     this.latestRoomSeed = roomSeed;
-    const mk = state.map.rows.join('|') + state.map.w + state.theme;
     let mapBuildPromise = null;
-    if (mk !== this.mapKey || state.theme !== this.themeKey) {
-      this.mapKey = mk;
-      this.themeKey = state.theme;
-      mapBuildPromise = this.requestMapBuild(state.map, state.theme, roomSeed);
+    const mapChangedRef = state.map !== this._lastMapRef || (state.map?.rows?.length || 0) !== this._lastMapRowsLen || state.theme !== this.themeKey;
+    if (mapChangedRef) {
+      const mk = state.map.rows.join('|') + state.map.w + state.theme;
+      this._lastMapRef = state.map;
+      this._lastMapRowsLen = state.map?.rows?.length || 0;
+      if (mk !== this.mapKey || state.theme !== this.themeKey) {
+        this.mapKey = mk;
+        this.themeKey = state.theme;
+        mapBuildPromise = this.requestMapBuild(state.map, state.theme, roomSeed);
+      }
     }
-    if (this.appliedThemeKey) this.setDayNightTime(state.timeOfDay || this.timeOfDay);
-    else this.timeOfDay = state.timeOfDay || this.timeOfDay;
+    if (this.appliedThemeKey) {
+      const nextTod = state.timeOfDay || this.timeOfDay;
+      if (nextTod !== this.timeOfDay) this.setDayNightTime(nextTod);
+    } else {
+      this.timeOfDay = state.timeOfDay || this.timeOfDay;
+    }
 
     // Sync user-placed decorations & ground cards
-    this.syncList(state.decor || [], this.decorObjs, d => {
-      const o = buildProp(d.e);
-      const r = rnd(d.id);
-      o.rotation.y = r() * 6.28;
-      return o;
-    });
-    this.syncList(state.cards || [], this.cardObjs, () => buildEnvelope());
+    const decor = state.decor || [];
+    if (decor.length > 0 || this.decorObjs.size > 0) {
+      this.syncList(decor, this.decorObjs, d => {
+        const o = buildProp(d.e);
+        const r = rnd(d.id);
+        o.rotation.y = r() * 6.28;
+        return o;
+      });
+    }
+    const cards = state.cards || [];
+    if (cards.length > 0 || this.cardObjs.size > 0) {
+      this.syncList(cards, this.cardObjs, () => buildEnvelope());
+    }
 
     // Sync Christmas Tree Ornaments
     const orns = state.treeOrnaments || [];
-    const ok = state.theme + ':' + orns.map(o => `${o.id}:${o.key}`).join(',');
+    const ok = orns.length === 0 ? state.theme + ':' : state.theme + ':' + orns.map(o => `${o.id}:${o.key}`).join(',');
     if (ok !== this.ornamentKey) {
       this.ornamentKey = ok;
       this.ornamentGroup.clear();
@@ -330,7 +353,7 @@ export class World {
     if (this.screenObj?.userData?.updateBanner) {
       const q = state.mediaQueue || [];
       const cur = state.mediaCurrent;
-      const bk = JSON.stringify({ v: cur?.id, t: cur?.title, by: cur?.addedByName, q: q.map(i => i.id) });
+      const bk = `${cur?.id || ''}|${cur?.title || ''}|${cur?.addedByName || ''}|${q.length}|${q.length ? q.map(i => i.id).join(',') : ''}`;
       if (bk !== this.mediaBannerKey) {
         this.mediaBannerKey = bk;
         this.screenObj.userData.updateBanner(cur, q);
@@ -552,10 +575,31 @@ export class World {
 
   setGraphicsQuality(profile) {
     this.particleScale = profile.particleScale;
+    this.maxPointLights = profile.maxPointLights ?? (profile.shadows ? 6 : 2);
+    this.particleFrameSkip = profile.particleFrameSkip ?? 1;
     this.sun.castShadow = profile.shadows;
     this.sun.shadow.mapSize.set(profile.shadowMapSize, profile.shadowMapSize);
     this.sun.shadow.needsUpdate = true;
     if (this.pcfg) this.initParticles(this.pcfg);
+    this.applyPointLightBudget();
+  }
+
+  applyPointLightBudget() {
+    const budget = Math.max(0, Number(this.maxPointLights) || 0);
+    const lights = [];
+    const collect = (root) => {
+      if (!root) return;
+      root.traverse((obj) => {
+        if (obj.isPointLight) lights.push(obj);
+      });
+    };
+    collect(this.group);
+    collect(this.nightSkyGroup);
+    // Prioritize strongest hero lights (e.g. giant tree, campfire, shrine) first
+    lights.sort((a, b) => (b.intensity * (b.distance || 10)) - (a.intensity * (a.distance || 10)));
+    for (let i = 0; i < lights.length; i++) {
+      lights[i].visible = i < budget;
+    }
   }
 
   setDayNightTime(time) {
@@ -755,6 +799,7 @@ export class World {
     }
     this.replacementTemplates = new Map();
     this.modelReplacementPromises = [];
+    this._staticBatchGroups = new Map();
 
     this.campfires = [];
     this.animatedModels = [];
@@ -783,7 +828,7 @@ export class World {
       }
     }
 
-    const inst = async (g, m, list, fn, progressStart, progressEnd, message) => {
+    const inst = async (g, m, list, fn, progressStart, progressEnd, message, castShadow = false) => {
       if (!list.length) return null;
       const im = new THREE.InstancedMesh(g, m, list.length);
       const d = new THREE.Object3D(),
@@ -799,7 +844,8 @@ export class World {
           await this.yieldMapBuild(progress, message, themeKey);
         }
       }
-      im.castShadow = im.receiveShadow = true;
+      im.castShadow = castShadow;
+      im.receiveShadow = true;
       this.group.add(im);
       return im;
     };
@@ -814,18 +860,18 @@ export class World {
     await inst(slab, white, cells.floor, (x, y, d, col) => {
       d.position.set(x * TILE, -0.1, y * TILE);
       return col.copy((x + y) & 1 ? f1 : f0);
-    }, 14, 31, 'Dựng mặt nền...');
+    }, 14, 31, 'Dựng mặt nền...', false);
     await inst(slab, white, cells.path, (x, y, d, col) => {
       d.position.set(x * TILE, -0.09, y * TILE);
       return col.copy(pCol);
-    }, 31, 35, 'Dựng lối đi...');
+    }, 31, 35, 'Dựng lối đi...', false);
     await inst(slab, white, cells.rug, (x, y, d, col) => {
       d.position.set(x * TILE, -0.07, y * TILE);
       return col.set(th.rug);
-    }, 35, 38, 'Dựng khu vực trang trí...');
+    }, 35, 38, 'Dựng khu vực trang trí...', false);
     await inst(
       slab,
-      mat('#ffffff', { roughness: 0.2, metalness: 0.2, emissive: th.water, emissiveIntensity: 0.18 }),
+      mat('#ffffff', { emissive: th.water, emissiveIntensity: 0.18 }),
       cells.water,
       (x, y, d, col) => {
         d.position.set(x * TILE, -0.22, y * TILE);
@@ -833,12 +879,13 @@ export class World {
       },
       38,
       41,
-      'Dựng khu vực mặt nước...'
+      'Dựng khu vực mặt nước...',
+      false
     );
     await inst(wallG, white, cells.wall, (x, y, d, col) => {
       d.position.set(x * TILE, WALL_H / 2, y * TILE);
       return col.set(th.wall).multiplyScalar(0.85 + ((x * 7 + y * 13) % 5) * 0.05);
-    }, 41, 54, 'Dựng tường và công trình...');
+    }, 41, 54, 'Dựng tường và công trình...', true);
 
     if (themeKey === 'tet') {
       // Tet replaces map_tree with custom design_model/kumquat.js
@@ -890,7 +937,7 @@ export class World {
     // Ground plane beyond map
     const ground = new THREE.Mesh(
       geo('ground', () => new THREE.PlaneGeometry(600, 600)),
-      new THREE.MeshStandardMaterial({ color: new THREE.Color(th.bg).multiplyScalar(0.85), roughness: 1 })
+      new THREE.MeshLambertMaterial({ color: new THREE.Color(th.bg).multiplyScalar(0.85) })
     );
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.4;
@@ -948,29 +995,36 @@ export class World {
       const h = this.features.hotspots[i];
       if (h.type === 'xmas_tree') {
         const { group, slots } = buildGiantChristmasTree();
+        optimizeStaticHierarchy(group);
         group.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, group);
         this.treeSlots = slots;
       } else if (h.type === 'ornament_table') {
         const tb = buildOrnamentTable();
+        optimizeStaticHierarchy(tb);
         tb.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, tb);
       } else if (h.type === 'campfire') {
         const cf = buildCampfire();
+        const flameSet = new Set(cf.userData.flames || []);
+        optimizeStaticHierarchy(cf, { skipSubtreePredicate: (n) => flameSet.has(n) });
         cf.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, cf);
         this.campfires.push(cf);
       } else if (h.type === 'giant_pumpkin') {
         const gp = buildGiantPumpkin();
+        optimizeStaticHierarchy(gp);
         gp.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, gp);
       } else if (h.type === 'small_pumpkin') {
         const sp = buildCarvedPumpkin(h.styleKey, 1.15);
+        optimizeStaticHierarchy(sp);
         sp.position.set(h.x * TILE, 0, h.y * TILE);
         sp.rotation.y = h.rot || 0;
         addMapModel(h.type, sp);
       } else if (h.type === 'costume_booth') {
         const cb = buildCostumeBooth(h.costumeKey);
+        optimizeStaticHierarchy(cb);
         cb.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, cb);
       } else if (h.type === 'mai_tree') {
@@ -999,10 +1053,12 @@ export class World {
         }
       } else if (h.type === 'firework_launcher') {
         const fl = buildFireworkLauncher();
+        optimizeStaticHierarchy(fl);
         fl.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, fl);
       } else if (h.type === 'firecracker_table') {
         const ft = buildFirecrackerTable();
+        optimizeStaticHierarchy(ft);
         ft.position.set(h.x * TILE, 0, h.y * TILE);
         addMapModel(h.type, ft);
       } else if (h.type === 'heart_tree') {
@@ -1072,6 +1128,7 @@ export class World {
         this.casinoObjs.push(pub);
       } else if (['community_tree', 'sled_race', 'haunted_mansion', 'costume_runway', 'photo_hunt', 'photo_spot', 'dance_stage', 'mansion_key', 'photo_collectible', 'christmas_gift', 'halloween_treasure', 'tet_exploration_item'].includes(h.type)) {
         const landmark = buildSeasonalLandmark(h.type, h.keyId || h.itemId || h.giftId || h.treasureId || '');
+        optimizeStaticHierarchy(landmark);
         landmark.position.set(h.x * TILE, 0, h.y * TILE);
         this.group.add(landmark);
         if (h.type === 'community_tree') this.communityTreeGroup = landmark;
@@ -1123,7 +1180,7 @@ export class World {
       this.buildPhotoBoothWall(map);
     }
 
-    this. sun.target.position.set((map.w * TILE) / 2, 0, (map.h * TILE) / 2);
+    this.sun.target.position.set((map.w * TILE) / 2, 0, (map.h * TILE) / 2);
     if (this.modelReplacementPromises.length) {
       await this.yieldMapBuild(94, 'Đang tải mô hình 3D...', themeKey);
       while (this.modelReplacementPromises.length) {
@@ -1131,7 +1188,30 @@ export class World {
         await Promise.all(pending);
       }
     }
+    this.batchStaticReplacements();
+    this.applyPointLightBudget();
     await this.yieldMapBuild(98, 'Hoàn tất bản đồ...', themeKey);
+  }
+
+  batchStaticReplacements() {
+    if (!this._staticBatchGroups || this._staticBatchGroups.size === 0) return;
+    for (const replacements of this._staticBatchGroups.values()) {
+      if (!replacements || replacements.length < 2) continue;
+      const batch = buildInstancedBatchesFromGroups(replacements);
+      if (batch.children.length === 0) continue;
+      this.group.add(batch);
+      // Detach only the single-material static Mesh leaves that buildInstancedBatchesFromGroups batched
+      for (const rep of replacements) {
+        const toDetach = [];
+        rep.traverse((child) => {
+          if (child.isMesh && !child.isInstancedMesh && child.geometry && child.material && !Array.isArray(child.material)) {
+            toDetach.push(child);
+          }
+        });
+        for (const m of toDetach) m.parent?.remove(m);
+      }
+    }
+    this._staticBatchGroups.clear();
   }
 
   applyModelReplacement(map, target, group) {
@@ -1144,15 +1224,26 @@ export class World {
     try {
       const key = `${map}:${target}`;
       if (!this.replacementTemplates.has(key)) {
-        this.replacementTemplates.set(key, instantiateReplacement(map, target));
+        this.replacementTemplates.set(
+          key,
+          instantiateReplacement(map, target).then((tpl) => {
+            if (tpl && !isMeaningfulUpdateFn(tpl.userData?.update)) {
+              optimizeStaticHierarchy(tpl, { maxInstancedDecor: target === 'map_tree' ? 96 : 56 });
+            }
+            return tpl;
+          })
+        );
       }
       const template = await this.replacementTemplates.get(key);
       if (!template || !this.group.getObjectById(group.id)) return;
-      const hasAnimation = typeof template.userData.update === 'function';
+      const hasAnimation = isMeaningfulUpdateFn(template.userData?.update);
       const replacement = hasAnimation
         ? (template.parent ? await instantiateReplacement(map, target) : template)
         : template.clone(true);
       if (!replacement || !this.group.getObjectById(group.id)) return;
+      if (hasAnimation) {
+        optimizeAnimatedHierarchy(replacement, { maxInstancedDecor: 56 });
+      }
       if (map === 'casino' && target === 'roulette') {
         group.userData.rotor = replacement.userData.rotor;
         group.userData.ballGroup = replacement.userData.ballGroup;
@@ -1213,6 +1304,11 @@ export class World {
       const preservedObjects = new Set(group.userData.envelopes || []);
       for (const child of group.children) child.visible = preservedObjects.has(child);
       group.add(replacement);
+
+      if (!hasAnimation && (target === 'single_chair' || target === 'couple_sofa' || target === 'map_tree')) {
+        if (!this._staticBatchGroups.has(key)) this._staticBatchGroups.set(key, []);
+        this._staticBatchGroups.get(key).push(replacement);
+      }
     } catch (error) {
       console.error(`Could not apply model replacement for ${map}/${target}:`, error);
     }
@@ -1471,23 +1567,36 @@ export class World {
     for (const animation of this.animatedModels) animation.update.call(animation.model.userData, this.t, dt);
     const now = performance.now();
 
-    // 1. Ambient theme particles
-    for (const p of this.particles) {
-      p.position.y -= p.vy * dt;
-      p.position.x += (p.vx + Math.sin(this.t + p.phase) * 0.25) * dt;
-      if (p.position.y < 0.2) {
-        p.position.y = 14;
-        p.position.x = center.x + (Math.random() - 0.5) * 42;
-        p.position.z = center.z + (Math.random() - 0.5) * 42;
+    // 1. Ambient theme particles (throttled on low-tier devices to halve CPU/GPU buffer uploads)
+    if (this.particles.length > 0) {
+      this._particleDtAcc += dt;
+      this._particleTick += 1;
+      const skip = Math.max(1, this.particleFrameSkip || 1);
+      if (this._particleTick >= skip) {
+        const stepDt = this._particleDtAcc;
+        this._particleDtAcc = 0;
+        this._particleTick = 0;
+        if (camera) this.particleDummy.quaternion.copy(camera.quaternion);
+        else this.particleDummy.quaternion.identity();
+        for (let i = 0; i < this.particles.length; i++) {
+          const p = this.particles[i];
+          p.position.y -= p.vy * stepDt;
+          p.position.x += (p.vx + Math.sin(this.t + p.phase) * 0.25) * stepDt;
+          if (p.position.y < 0.2) {
+            p.position.y = 14;
+            p.position.x = center.x + (Math.random() - 0.5) * 42;
+            p.position.z = center.z + (Math.random() - 0.5) * 42;
+          }
+          this.particleDummy.position.copy(p.position);
+          this.particleDummy.scale.set(p.scale, p.scale, 1);
+          this.particleDummy.updateMatrix();
+          p.batch.mesh.setMatrixAt(p.index, this.particleDummy.matrix);
+        }
+        for (let i = 0; i < this.particleBatches.length; i++) {
+          this.particleBatches[i].mesh.instanceMatrix.needsUpdate = true;
+        }
       }
-      this.particleDummy.position.copy(p.position);
-      if (camera) this.particleDummy.quaternion.copy(camera.quaternion);
-      else this.particleDummy.quaternion.identity();
-      this.particleDummy.scale.set(p.scale, p.scale, 1);
-      this.particleDummy.updateMatrix();
-      p.batch.mesh.setMatrixAt(p.index, this.particleDummy.matrix);
     }
-    for (const batch of this.particleBatches) batch.mesh.instanceMatrix.needsUpdate = true;
 
     // 2. Campfire flame flicker
     for (const cf of this.campfires) {
@@ -1570,16 +1679,20 @@ export class World {
       }
     }
 
-    // 7. Bobbing/spinning user decor & cards
-    const anim = o => {
-      o.traverse(c => {
-        if (c.userData.spin) c.rotation.y = this.t * 1.5;
-        if (c.userData.bob) c.position.y = 0.85 + Math.sin(this.t * 2.2) * 0.1;
-      });
-    };
-    this.decorObjs.forEach(anim);
-    this.cardObjs.forEach(anim);
-    this.valentineObjs.forEach(anim);
+    // 7. Bobbing/spinning user decor & cards (skip entirely when empty)
+    if (this.decorObjs.size > 0 || this.cardObjs.size > 0 || this.valentineObjs.length > 0) {
+      const tSpin = this.t * 1.5;
+      const tBob = 0.85 + Math.sin(this.t * 2.2) * 0.1;
+      const anim = (o) => {
+        o.traverse((c) => {
+          if (c.userData.spin) c.rotation.y = tSpin;
+          if (c.userData.bob) c.position.y = tBob;
+        });
+      };
+      if (this.decorObjs.size > 0) this.decorObjs.forEach(anim);
+      if (this.cardObjs.size > 0) this.cardObjs.forEach(anim);
+      if (this.valentineObjs.length > 0) this.valentineObjs.forEach(anim);
+    }
 
     // 8. Casino Arcade 3D models animation & physics
     for (const co of this.casinoObjs) {

@@ -12,7 +12,21 @@ export const geo = (key, make) => {
 export const mat = (color, opts = {}) => {
   const k = color + JSON.stringify(opts);
   if (!matCache.has(k)) {
-    const m = new THREE.MeshStandardMaterial({ color, roughness: 0.75, metalness: 0.05, ...opts });
+    const metalness = opts.metalness ?? 0.05;
+    const needsPbr =
+      metalness > 0.22 ||
+      opts.normalMap ||
+      opts.roughnessMap ||
+      opts.metalnessMap ||
+      opts.envMap ||
+      opts.bumpMap;
+    let m;
+    if (needsPbr) {
+      m = new THREE.MeshStandardMaterial({ color, roughness: 0.75, metalness: 0.05, ...opts });
+    } else {
+      const { roughness: _r, metalness: _m, ...lambertOpts } = opts;
+      m = new THREE.MeshLambertMaterial({ color, ...lambertOpts });
+    }
     m.userData = { ...(m.userData || {}), shared: true };
     matCache.set(k, m);
   }

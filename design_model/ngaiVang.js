@@ -14,9 +14,9 @@ function rng(seed) {
 }
 
 const BOX = new THREE.BoxGeometry(1, 1, 1);
-const SPH = new THREE.SphereGeometry(1, 16, 12);
-const CYL = new THREE.CylinderGeometry(1, 1, 1, 14);
-const CONE = new THREE.ConeGeometry(1, 1, 10);
+const SPH = new THREE.SphereGeometry(1, 8, 6);
+const CYL = new THREE.CylinderGeometry(1, 1, 1, 10);
+const CONE = new THREE.ConeGeometry(1, 1, 8);
 const Z = new THREE.Vector3(0, 0, 1);
 
 export function buildSingleChair() {

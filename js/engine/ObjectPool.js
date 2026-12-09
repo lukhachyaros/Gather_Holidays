@@ -164,7 +164,7 @@ export function buildInstancedBatchesFromGroups(groups) {
     if (!grp) continue;
     grp.updateMatrixWorld(true);
     grp.traverse((child) => {
-      if (!child.isMesh || !child.geometry || !child.material || Array.isArray(child.material)) return;
+      if (!child.isMesh || child.isInstancedMesh || !child.geometry || !child.material || Array.isArray(child.material)) return;
       const key = `${child.geometry.uuid}:${child.material.uuid}:${child.castShadow ? 1 : 0}:${child.receiveShadow ? 1 : 0}`;
       let bucket = buckets.get(key);
       if (!bucket) {

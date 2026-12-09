@@ -21,7 +21,7 @@ function rbox(w, h, d, r = 0.04, b = 0.02) {
   s.lineTo(x + W, y + H - rr); s.quadraticCurveTo(x + W, y + H, x + W - rr, y + H);
   s.lineTo(x + rr, y + H); s.quadraticCurveTo(x, y + H, x, y + H - rr);
   s.lineTo(x, y + rr); s.quadraticCurveTo(x, y, x + rr, y);
-  const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 3, curveSegments: 6 });
+  const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 1, curveSegments: 3 });
   g.translate(0, 0, -(d - 2 * b) / 2);
   return g;
 }
@@ -76,17 +76,18 @@ export function buildChristmasChair() {
     parent.add(m);
     return m;
   };
-  const SPH = new THREE.SphereGeometry(1, 14, 10);
-  const CYL = new THREE.CylinderGeometry(1, 1, 1, 16);
-  const CONE = new THREE.ConeGeometry(1, 1, 8);
+  const SPH = new THREE.SphereGeometry(1, 8, 6);
+  const CYL = new THREE.CylinderGeometry(1, 1, 1, 10);
+  const CONE = new THREE.ConeGeometry(1, 1, 7);
   const BOX = new THREE.BoxGeometry(1, 1, 1);
 
   // ---------- Chân tiện + bánh xe đồng ----------
-  const legGeo = new THREE.LatheGeometry([[0.022, 0], [0.03, 0.035], [0.04, 0.075], [0.03, 0.115], [0.042, 0.165]].map(([r, y]) => new THREE.Vector2(r, y)), 14);
+  const legGeo = new THREE.LatheGeometry([[0.022, 0], [0.03, 0.035], [0.04, 0.075], [0.03, 0.115], [0.042, 0.165]].map(([r, y]) => new THREE.Vector2(r, y)), 8);
+  const casterTorus = new THREE.TorusGeometry(0.022, 0.007, 4, 8);
   [-1, 1].forEach(s => {
     put(legGeo, wood, [s * 0.36, 0, 0.33]);
     put(SPH, brass, [s * 0.36, 0.022, 0.33], [0.026, 0.026, 0.026]);
-    put(new THREE.TorusGeometry(0.022, 0.007, 6, 12), brass, [s * 0.36, 0.014, 0.33], [1, 1, 1], [0, Math.PI / 2, 0]);
+    put(casterTorus, brass, [s * 0.36, 0.014, 0.33], [1, 1, 1], [0, Math.PI / 2, 0]);
     // chân sau xiên ra sau
     put(CYL, wood, [s * 0.34, 0.085, -0.37], [0.03, 0.18, 0.03], [-0.22, 0, 0]);
   });
@@ -98,13 +99,15 @@ export function buildChristmasChair() {
   put(new THREE.BoxGeometry(0.705, 0.005, 0.685), velvetDark, [0, 0.358, 0.04]);              // viền nệm
 
   // ---------- Tay vịn cuộn ----------
+  const armRing1 = new THREE.TorusGeometry(0.05, 0.008, 4, 10);
+  const armRing2 = new THREE.TorusGeometry(0.025, 0.006, 4, 8);
   [-1, 1].forEach(s => {
     const x = s * 0.405;
     put(rbox(0.14, 0.3, 0.8, 0.05), velvet, [x, 0.45, 0]);
     put(CYL, velvet, [x, 0.6, 0], [0.085, 0.8, 0.085], [Math.PI / 2, 0, 0]);                 // cuộn trên
     put(SPH, velvet, [x, 0.6, 0.4], [0.085, 0.085, 0.04]);                                    // mặt cuộn trước
-    put(new THREE.TorusGeometry(0.05, 0.008, 6, 20), velvetDark, [x, 0.6, 0.44]);
-    put(new THREE.TorusGeometry(0.025, 0.006, 6, 14), velvetDark, [x, 0.6, 0.442]);
+    put(armRing1, velvetDark, [x, 0.6, 0.44]);
+    put(armRing2, velvetDark, [x, 0.6, 0.442]);
     // họa tiết bông tuyết thêu vàng trên tay vịn
     const flake = new THREE.Group(); flake.position.set(x, 0.688, 0.02); g.add(flake);
     for (let k = 0; k < 3; k++) put(BOX, brass, [0, 0, 0], [0.1, 0.002, 0.008], [0, (k * Math.PI) / 3, 0], flake);
@@ -113,13 +116,14 @@ export function buildChristmasChair() {
 
   // ---------- Lưng cao bọc nhung, bấm nút ----------
   const back = put(rbox(0.9, 0.76, 0.17, 0.08), velvet, [0, 0.74, -0.32], [1, 1, 1], [-0.1, 0, 0]);
-  const btnGeo = new THREE.SphereGeometry(0.016, 8, 6);
+  const btnGeo = new THREE.SphereGeometry(0.016, 6, 5);
+  const btnRingGeo = new THREE.TorusGeometry(0.026, 0.006, 4, 8);
   const rows = [[0.58, [-0.26, -0.13, 0, 0.13, 0.26]], [0.69, [-0.195, -0.065, 0.065, 0.195]], [0.8, [-0.26, -0.13, 0, 0.13, 0.26]], [0.91, [-0.195, -0.065, 0.065, 0.195]]];
   rows.forEach(([y, xs]) => xs.forEach(x => {
     const z = -0.32 + 0.085 + 0.012 - (y - 0.74) * 0.1;
     put(btnGeo, velvetDark, [x, y, z]);
     // nếp lõm nhẹ quanh nút
-    put(new THREE.TorusGeometry(0.026, 0.006, 6, 12), velvetLight, [x, y, z - 0.004], [1, 1, 0.5], [-0.1, 0, 0]);
+    put(btnRingGeo, velvetLight, [x, y, z - 0.004], [1, 1, 0.5], [-0.1, 0, 0]);
   }));
 
   // ---------- Viền lông trắng trên đỉnh lưng ----------
@@ -127,8 +131,8 @@ export function buildChristmasChair() {
   put(CYL, fur, [0, 0, 0], [0.105, 0.86, 0.105], [0, 0, Math.PI / 2], furG);
   put(SPH, fur, [0.43, 0, 0], [0.105, 0.105, 0.105], [0, 0, 0], furG);
   put(SPH, fur, [-0.43, 0, 0], [0.105, 0.105, 0.105], [0, 0, 0], furG);
-  const FUZZ = 260;
-  const fuzz = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 7, 5), fur, FUZZ);
+  const FUZZ = 64;
+  const fuzz = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 6, 4), fur, FUZZ);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < FUZZ; i++) {
     const a = rand() * Math.PI * 2, x = rr(-0.45, 0.45), R = 0.105;

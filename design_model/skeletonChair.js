@@ -23,7 +23,7 @@ function rbox(w, h, d, r = 0.04, b = 0.02) {
   s.lineTo(x + W, y + H - rr); s.quadraticCurveTo(x + W, y + H, x + W - rr, y + H);
   s.lineTo(x + rr, y + H); s.quadraticCurveTo(x, y + H, x, y + H - rr);
   s.lineTo(x, y + rr); s.quadraticCurveTo(x, y, x + rr, y);
-  const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 4, curveSegments: 8 });
+  const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 1, curveSegments: 4 });
   g.translate(0, 0, -(d - 2 * b) / 2);
   return g;
 }

@@ -14,6 +14,13 @@ const _toTarget = new THREE.Vector3();
 export class HUDManager {
   constructor() {
     this._diegeticEl = null;
+    this._diegeticRing = null;
+    this._diegeticLabel = null;
+    this._diegeticVisible = false;
+    this._diegeticX = -9999;
+    this._diegeticY = -9999;
+    this._diegeticKeyText = '';
+    this._diegeticLabelText = '';
     this._radarLayer = null;
     this._radarNodes = new Map();
     this._esc = (s) =>
@@ -32,6 +39,8 @@ export class HUDManager {
       document.body.appendChild(el);
     }
     this._diegeticEl = el;
+    this._diegeticRing = el.querySelector('.diegetic-ring');
+    this._diegeticLabel = el.querySelector('.diegetic-label');
     return el;
   }
 
@@ -64,12 +73,15 @@ export class HUDManager {
    * right on top of the interactive object.
    */
   updateDiegeticPrompt({ visible, label = '', worldPos = null, camera = null, keyLabel = 'E' } = {}) {
-    const el = this._ensureDiegeticPrompt();
-    if (!el) return;
     if (!visible || !worldPos || !camera) {
-      el.classList.add('hidden');
+      if (this._diegeticVisible && this._diegeticEl) {
+        this._diegeticEl.classList.add('hidden');
+        this._diegeticVisible = false;
+      }
       return;
     }
+    const el = this._ensureDiegeticPrompt();
+    if (!el) return;
 
     _projVec.set(worldPos.x, worldPos.y, worldPos.z).project(camera);
     const inFront = _projVec.z >= -1 && _projVec.z <= 1;
@@ -87,12 +99,25 @@ export class HUDManager {
       sy = Math.max(76, Math.min(h - 115, sy));
     }
 
-    el.classList.remove('hidden');
-    el.style.transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy)}px, 0) translate(-50%, -50%)`;
-    const ring = el.querySelector('.diegetic-ring');
-    const lbl = el.querySelector('.diegetic-label');
-    if (ring && ring.textContent !== keyLabel) ring.textContent = keyLabel;
-    if (lbl && lbl.textContent !== label) lbl.textContent = label;
+    const rx = Math.round(sx);
+    const ry = Math.round(sy);
+    if (!this._diegeticVisible) {
+      el.classList.remove('hidden');
+      this._diegeticVisible = true;
+    }
+    if (rx !== this._diegeticX || ry !== this._diegeticY) {
+      this._diegeticX = rx;
+      this._diegeticY = ry;
+      el.style.transform = `translate3d(${rx}px, ${ry}px, 0) translate(-50%, -50%)`;
+    }
+    if (this._diegeticRing && this._diegeticKeyText !== keyLabel) {
+      this._diegeticKeyText = keyLabel;
+      this._diegeticRing.textContent = keyLabel;
+    }
+    if (this._diegeticLabel && this._diegeticLabelText !== label) {
+      this._diegeticLabelText = label;
+      this._diegeticLabel.textContent = label;
+    }
   }
 
   /**
@@ -100,8 +125,14 @@ export class HUDManager {
    * - type: 'vampire' | 'voice' | 'dragon' | 'gift'
    */
   updateEdgeRadar(targets = [], camera = null) {
+    if ((!targets || targets.length === 0) && this._radarNodes.size === 0) return;
     const layer = this._ensureRadarLayer();
     if (!layer || !camera) return;
+
+    if (!targets || targets.length === 0) {
+      this.clearRadar();
+      return;
+    }
 
     const seen = new Set();
     const w = window.innerWidth || 1280;
@@ -126,13 +157,25 @@ export class HUDManager {
       if (onScreen && !t.alwaysShow) continue;
 
       seen.add(t.id);
-      let node = this._radarNodes.get(t.id);
-      if (!node) {
-        node = document.createElement('div');
+      let entry = this._radarNodes.get(t.id);
+      if (!entry) {
+        const node = document.createElement('div');
         node.className = `edge-radar-pill radar-${t.type || 'voice'}`;
         node.innerHTML = `<span class="radar-arrow">▲</span><span class="radar-icon"></span><span class="radar-text"></span>`;
         layer.appendChild(node);
-        this._radarNodes.set(t.id, node);
+        entry = {
+          node,
+          arrow: node.querySelector('.radar-arrow'),
+          icon: node.querySelector('.radar-icon'),
+          text: node.querySelector('.radar-text'),
+          cls: node.className,
+          x: -9999,
+          y: -9999,
+          deg: -9999,
+          iconTxt: '',
+          labelTxt: '',
+        };
+        this._radarNodes.set(t.id, entry);
       }
 
       // Compute horizontal angle relative to camera forward
@@ -143,31 +186,46 @@ export class HUDManager {
       const rightDot = _toTarget.dot(_camRight);
       const screenAngle = Math.atan2(-fwdDot, rightDot); // 0 = right, -PI/2 = top
 
-      const px = cx + Math.cos(screenAngle) * rx;
-      const py = cy + Math.sin(screenAngle) * ry;
-      const deg = (screenAngle * 180) / Math.PI + 90;
+      const px = Math.round(cx + Math.cos(screenAngle) * rx);
+      const py = Math.round(cy + Math.sin(screenAngle) * ry);
+      const deg = Math.round((screenAngle * 180) / Math.PI + 90);
 
-      node.style.transform = `translate3d(${Math.round(px)}px, ${Math.round(py)}px, 0) translate(-50%, -50%)`;
-      node.className = `edge-radar-pill radar-${t.type || 'voice'}${t.urgent ? ' urgent' : ''}`;
-      const arrow = node.querySelector('.radar-arrow');
-      const icon = node.querySelector('.radar-icon');
-      const text = node.querySelector('.radar-text');
-      if (arrow) arrow.style.transform = `rotate(${Math.round(deg)}deg)`;
-      if (icon && icon.textContent !== (t.icon || '📍')) icon.textContent = t.icon || '📍';
+      if (px !== entry.x || py !== entry.y) {
+        entry.x = px;
+        entry.y = py;
+        entry.node.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -50%)`;
+      }
+      const nextCls = `edge-radar-pill radar-${t.type || 'voice'}${t.urgent ? ' urgent' : ''}`;
+      if (entry.cls !== nextCls) {
+        entry.cls = nextCls;
+        entry.node.className = nextCls;
+      }
+      if (entry.arrow && entry.deg !== deg) {
+        entry.deg = deg;
+        entry.arrow.style.transform = `rotate(${deg}deg)`;
+      }
+      const nextIcon = t.icon || '📍';
+      if (entry.icon && entry.iconTxt !== nextIcon) {
+        entry.iconTxt = nextIcon;
+        entry.icon.textContent = nextIcon;
+      }
       const distLabel = `${t.label || ''} ${Math.round(dist)}m`.trim();
-      if (text && text.textContent !== distLabel) text.textContent = distLabel;
+      if (entry.text && entry.labelTxt !== distLabel) {
+        entry.labelTxt = distLabel;
+        entry.text.textContent = distLabel;
+      }
     }
 
-    for (const [id, node] of this._radarNodes) {
+    for (const [id, entry] of this._radarNodes) {
       if (!seen.has(id)) {
-        node.remove();
+        entry.node.remove();
         this._radarNodes.delete(id);
       }
     }
   }
 
   clearRadar() {
-    for (const node of this._radarNodes.values()) node.remove();
+    for (const entry of this._radarNodes.values()) entry.node.remove();
     this._radarNodes.clear();
   }
 

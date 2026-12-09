@@ -20,7 +20,7 @@ function rbox(w, h, d, r = 0.04, b = 0.02) {
   s.lineTo(x + W, y + H - rr); s.quadraticCurveTo(x + W, y + H, x + W - rr, y + H);
   s.lineTo(x + rr, y + H); s.quadraticCurveTo(x, y + H, x, y + H - rr);
   s.lineTo(x, y + rr); s.quadraticCurveTo(x, y, x + rr, y);
-  const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 3, curveSegments: 6 });
+  const g = new THREE.ExtrudeGeometry(s, { depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 1, curveSegments: 3 });
   g.translate(0, 0, -(d - 2 * b) / 2);
   return g;
 }
@@ -74,9 +74,9 @@ export function buildCoupleSofa() {
   const fur = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 1 });
   const green = new THREE.MeshStandardMaterial({ color: '#1e6b3a', roughness: 0.8 });
 
-  const SPH = new THREE.SphereGeometry(1, 14, 10);
-  const CYL = new THREE.CylinderGeometry(1, 1, 1, 16);
-  const CONE = new THREE.ConeGeometry(1, 1, 8);
+  const SPH = new THREE.SphereGeometry(1, 8, 6);
+  const CYL = new THREE.CylinderGeometry(1, 1, 1, 10);
+  const CONE = new THREE.ConeGeometry(1, 1, 7);
   const BOX = new THREE.BoxGeometry(1, 1, 1);
   const put = (geo, mat, p, s = [1, 1, 1], r = [0, 0, 0], parent = g) => {
     const m = new THREE.Mesh(geo, mat);
@@ -90,11 +90,12 @@ export function buildCoupleSofa() {
   const AX = W / 2;            // vị trí tay vịn
 
   // ---------- Chân tiện (6 chân) ----------
-  const legGeo = new THREE.LatheGeometry([[0.022, 0], [0.03, 0.035], [0.04, 0.075], [0.03, 0.115], [0.042, 0.165]].map(([r, y]) => new THREE.Vector2(r, y)), 14);
+  const legGeo = new THREE.LatheGeometry([[0.022, 0], [0.03, 0.035], [0.04, 0.075], [0.03, 0.115], [0.042, 0.165]].map(([r, y]) => new THREE.Vector2(r, y)), 8);
+  const casterTorus = new THREE.TorusGeometry(0.022, 0.007, 4, 8);
   [-1, 1].forEach(s => {
     put(legGeo, wood, [s * 0.77, 0, 0.33]);
     put(SPH, brass, [s * 0.77, 0.022, 0.33], [0.026, 0.026, 0.026]);
-    put(new THREE.TorusGeometry(0.022, 0.007, 6, 12), brass, [s * 0.77, 0.014, 0.33], [1, 1, 1], [0, Math.PI / 2, 0]);
+    put(casterTorus, brass, [s * 0.77, 0.014, 0.33], [1, 1, 1], [0, Math.PI / 2, 0]);
     put(legGeo, wood, [s * 0.25, 0, 0.35]);
     put(CYL, wood, [s * 0.75, 0.085, -0.37], [0.03, 0.18, 0.03], [-0.22, 0, 0]);
   });
@@ -109,13 +110,15 @@ export function buildCoupleSofa() {
   });
 
   // ---------- Tay vịn cuộn ----------
+  const armRing1 = new THREE.TorusGeometry(0.05, 0.008, 4, 10);
+  const armRing2 = new THREE.TorusGeometry(0.025, 0.006, 4, 8);
   [-1, 1].forEach(s => {
     const x = s * (AX - 0.01);
     put(rbox(0.14, 0.32, 0.84, 0.05), velvet, [x, 0.46, 0]);
     put(CYL, velvet, [x, 0.62, 0], [0.085, 0.84, 0.085], [Math.PI / 2, 0, 0]);
     put(SPH, velvet, [x, 0.62, 0.42], [0.085, 0.085, 0.04]);
-    put(new THREE.TorusGeometry(0.05, 0.008, 6, 20), velvetDark, [x, 0.62, 0.46]);
-    put(new THREE.TorusGeometry(0.025, 0.006, 6, 14), velvetDark, [x, 0.62, 0.462]);
+    put(armRing1, velvetDark, [x, 0.62, 0.46]);
+    put(armRing2, velvetDark, [x, 0.62, 0.462]);
     // thêu bông tuyết + dây hoa văn vàng trên mặt ngoài tay vịn
     [[0.44, 0.14], [0.44, -0.16]].forEach(([y, z]) => {
       const f = new THREE.Group(); f.position.set(s * (AX + 0.067), y - 0.1, z); g.add(f);
@@ -126,7 +129,8 @@ export function buildCoupleSofa() {
 
   // ---------- Lưng cao bấm nút (2 hàng so le) ----------
   put(rbox(W + 0.02, 0.76, 0.17, 0.08), velvet, [0, 0.76, -0.33], [1, 1, 1], [-0.1, 0, 0]);
-  const btnGeo = new THREE.SphereGeometry(0.016, 8, 6);
+  const btnGeo = new THREE.SphereGeometry(0.016, 6, 5);
+  const btnRingGeo = new THREE.TorusGeometry(0.026, 0.006, 4, 8);
   const rowsY = [0.6, 0.71, 0.82, 0.93];
   rowsY.forEach((y, ri) => {
     const n = ri % 2 ? 11 : 12, off = ri % 2 ? 0.07 : 0;
@@ -134,7 +138,7 @@ export function buildCoupleSofa() {
       const x = -0.77 + i * (1.54 / (n - 1)) + 0 * off;
       const z = -0.33 + 0.085 + 0.012 - (y - 0.76) * 0.1;
       put(btnGeo, velvetDark, [x, y, z]);
-      put(new THREE.TorusGeometry(0.026, 0.006, 6, 12), velvetLight, [x, y, z - 0.004], [1, 1, 0.5], [-0.1, 0, 0]);
+      put(btnRingGeo, velvetLight, [x, y, z - 0.004], [1, 1, 0.5], [-0.1, 0, 0]);
     }
   });
 
@@ -143,8 +147,8 @@ export function buildCoupleSofa() {
   put(CYL, fur, [0, 0, 0], [0.105, W + 0.1, 0.105], [0, 0, Math.PI / 2], furG);
   put(SPH, fur, [AX + 0.05, 0, 0], [0.105, 0.105, 0.105], [0, 0, 0], furG);
   put(SPH, fur, [-AX - 0.05, 0, 0], [0.105, 0.105, 0.105], [0, 0, 0], furG);
-  const FUZZ = 480;
-  const fuzz = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 7, 5), fur, FUZZ);
+  const FUZZ = 96;
+  const fuzz = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 6, 4), fur, FUZZ);
   const d = new THREE.Object3D();
   for (let i = 0; i < FUZZ; i++) {
     const a = rand() * Math.PI * 2, R = 0.105;

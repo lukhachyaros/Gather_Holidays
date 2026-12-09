@@ -471,10 +471,10 @@ let mobileMoveVector = { x: 0, y: 0 };
 const adminFireEffects = new WeakMap();
 const GRAPHICS_QUALITY_KEY = 'gh_graphics_quality';
 const GRAPHICS_PROFILES = {
-  low: { pixelRatio: 0.65, shadows: false, shadowMapSize: 512, particleScale: 0.3 },
-  medium: { pixelRatio: 1, shadows: true, shadowMapSize: 512, particleScale: 0.65 },
-  // Sharper native resolution and shadows; Auto quality can step down on slower devices.
-  high: { pixelRatio: Math.min(window.devicePixelRatio || 1, 1.75), shadows: true, shadowMapSize: 2048, particleScale: 1 },
+  low: { pixelRatio: 0.72, shadows: false, shadowMapSize: 512, particleScale: 0.25, maxPointLights: 0, particleFrameSkip: 2, perfLowClass: true },
+  medium: { pixelRatio: Math.min(window.devicePixelRatio || 1, 1.0), shadows: false, shadowMapSize: 512, particleScale: 0.55, maxPointLights: 2, particleFrameSkip: 1, perfLowClass: false },
+  // Sharper native resolution and shadows on discrete GPUs; Auto steps down smoothly on battery/iGPUs.
+  high: { pixelRatio: Math.min(window.devicePixelRatio || 1, 1.35), shadows: true, shadowMapSize: 1024, particleScale: 0.9, maxPointLights: 6, particleFrameSkip: 1, perfLowClass: false },
 };
 const GRAPHICS_QUALITY_ORDER = ['low', 'medium', 'high'];
 const savedGraphicsQuality = localStorage.getItem(GRAPHICS_QUALITY_KEY);
@@ -487,10 +487,24 @@ function detectInitialGraphicsQuality() {
   const cores = navigator.hardwareConcurrency;
   const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
   if ((Number.isFinite(memory) && memory <= 2) || (Number.isFinite(cores) && cores <= 2)) return 'low';
-  if ((Number.isFinite(memory) && memory <= 4) || (Number.isFinite(cores) && cores <= 4) || coarsePointer) {
+  if ((Number.isFinite(memory) && memory <= 8) || (Number.isFinite(cores) && cores <= 8) || coarsePointer) {
     return 'medium';
   }
   return 'high';
+}
+function detectGpuTier(glRenderer) {
+  try {
+    const gl = glRenderer?.getContext?.();
+    if (!gl) return null;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const raw = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : String(gl.getParameter(gl.RENDERER) || '');
+    const lower = raw.toLowerCase();
+    if (!lower) return null;
+    if (/swiftshader|llvmpipe|software|basic render|warp/i.test(lower)) return 'low';
+    if (/nvidia|geforce|rtx|gtx|quadro|radeon rx|apple m\d/i.test(lower)) return 'high';
+    if (/intel|uhd|iris|hd graphics|vega|radeon\(tm\) graphics|mali|adreno/i.test(lower)) return 'medium';
+  } catch {}
+  return null;
 }
 let adaptiveGraphicsQuality = detectInitialGraphicsQuality();
 let lowGraphicsFpsSamples = 0;
@@ -515,6 +529,9 @@ function applyGraphicsQuality() {
   renderer.setPixelRatio(profile.pixelRatio);
   renderer.shadowMap.enabled = profile.shadows;
   renderer.shadowMap.needsUpdate = true;
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.toggle('perf-low', !!profile.perfLowClass);
+  }
   world.setGraphicsQuality(profile);
   resize();
   updateGraphicsQualityHint();
@@ -540,9 +557,9 @@ function updateAdaptiveGraphics(fps) {
 
   const tierIndex = GRAPHICS_QUALITY_ORDER.indexOf(adaptiveGraphicsQuality);
   let nextQuality = adaptiveGraphicsQuality;
-  if (lowGraphicsFpsSamples >= 3 && tierIndex > 0) {
+  if (lowGraphicsFpsSamples >= 2 && tierIndex > 0) {
     lowGraphicsFpsSamples = 0;
-    nextQuality = GRAPHICS_QUALITY_ORDER[tierIndex - 1];
+    nextQuality = fps < 18 ? 'low' : GRAPHICS_QUALITY_ORDER[tierIndex - 1];
   } else if (highGraphicsFpsSamples >= 12 && tierIndex < GRAPHICS_QUALITY_ORDER.length - 1) {
     highGraphicsFpsSamples = 0;
     nextQuality = GRAPHICS_QUALITY_ORDER[tierIndex + 1];
@@ -598,19 +615,27 @@ $('btnWebglDismiss')?.addEventListener('click', () => $('webglFallbackOverlay')?
 
 try {
   const gameCanvas = $('game');
+  const useAntialias = (window.devicePixelRatio || 1) < 1.5 && adaptiveGraphicsQuality !== 'low';
   renderer = new THREE.WebGLRenderer({
     canvas: gameCanvas,
-    antialias: true,
-    alpha: true,
+    antialias: useAntialias,
+    alpha: false,
     powerPreference: 'high-performance',
     stencil: false,
   });
+  const detectedGpuTier = detectGpuTier(renderer);
+  if (graphicsQuality === 'auto' && detectedGpuTier) {
+    adaptiveGraphicsQuality = detectedGpuTier;
+  }
   const initialGraphicsProfile = GRAPHICS_PROFILES[getActiveGraphicsQuality()];
   renderer.setPixelRatio(initialGraphicsProfile.pixelRatio);
   renderer.shadowMap.enabled = initialGraphicsProfile.shadows;
   renderer.shadowMap.type = THREE.PCFShadowMap;
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.toggle('perf-low', !!initialGraphicsProfile.perfLowClass);
+  }
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(70, Math.max(1, innerWidth) / Math.max(1, innerHeight), 0.1, 300);
+  camera = new THREE.PerspectiveCamera(70, Math.max(1, innerWidth) / Math.max(1, innerHeight), 0.1, 220);
   world = new World(scene, updateMapLoadingScreen);
   world.setGraphicsQuality(initialGraphicsProfile);
   updateGraphicsQualityHint();
@@ -3775,8 +3800,13 @@ $('lockModeSel').onchange = e => {
   );
 };
 
+let _cachedOverlayEls = null;
 function hasVisibleOverlay() {
-  return [...document.querySelectorAll('.overlay')].some(m => !m.classList.contains('hidden'));
+  if (!_cachedOverlayEls) _cachedOverlayEls = Array.from(document.querySelectorAll('.overlay'));
+  for (let i = 0; i < _cachedOverlayEls.length; i++) {
+    if (!_cachedOverlayEls[i].classList.contains('hidden')) return true;
+  }
+  return false;
 }
 
 function requestSafePointerLock(silent = false) {
@@ -6088,11 +6118,24 @@ const engineLoop = new EngineLoop({
   onFpsSample: (fps) => {
     currentFps = fps;
     const fpsEl = $('statFps');
-    if (fpsEl) fpsEl.textContent = `⚡ ${currentFps} FPS`;
+    if (fpsEl) {
+      fpsEl.textContent = `⚡ ${currentFps} FPS`;
+      if (renderer?.info?.render) {
+        fpsEl.title = `Draw calls: ${renderer.info.render.calls} · Triangles: ${renderer.info.render.triangles.toLocaleString()} · Mức: ${getActiveGraphicsQuality()}`;
+      }
+    }
     updateAdaptiveGraphics(currentFps);
   },
 });
 window.__gh_engineLoop = engineLoop;
+window.__gh_perfStats = () => ({
+  calls: renderer?.info?.render?.calls ?? 0,
+  triangles: renderer?.info?.render?.triangles ?? 0,
+  geometries: renderer?.info?.memory?.geometries ?? 0,
+  textures: renderer?.info?.memory?.textures ?? 0,
+  quality: getActiveGraphicsQuality(),
+  fps: currentFps,
+});
 engineLoop.start();
 
 function loop() {
